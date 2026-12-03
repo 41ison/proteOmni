@@ -2457,6 +2457,9 @@ SEQPROFILE_PROTON_MONO <- 1.007276467
 SEQPROFILE_CARBAMIDOMETHYL_MONO <- 57.021464
 # Oxidation of Met, +O
 SEQPROFILE_OXIDATION_MONO <- 15.994915
+# Heavy SIS isotope labels: [13C6, 15N2]-Lys and [13C6, 15N4]-Arg
+SEQPROFILE_HEAVY_LYS_MONO <- 8.014199
+SEQPROFILE_HEAVY_ARG_MONO <- 10.008269
 
 # Preset cleavage rules. `terminus` is the side of `residues` that is cut;
 # `blocked_by` holds residues that prevent cleavage when they sit on the other
@@ -3031,32 +3034,84 @@ classify_targeted_proteotypicity <- function(
 
 #' Candidate product-ion transitions for one peptide in SRM / MRM / PRM.
 #'
-#' Ranks singly charged `y`-ions (`y3`..`y_{n-1}`) that sit above the doubly
-#' charged precursor `m/z` (`mz > mz_2`, up to `product_mz_max`) to minimise
-#' chemical noise and preserve C-terminal heavy-isotope labels. Proline-N-side
-#' cleavages (`X-P`, i.e. `y`-fragment starting with `P`) receive a small boost.
+#' Filters product `y`-ions (`y3`..`y_{n-1}`) against the active precursor `m/z`
+#' (`mz_2` for `2+` precursors, `mz_3` for `3+` precursors, up to
+#' `product_mz_max`) to minimise chemical noise and preserve C-terminal heavy
+#' SIS isotope labels. Ranks valid `y3+` transitions by proline-N-side cleavage
+#' (`X-P`, `y`-fragment starting with `P`) first, `1+` ahead of `2+` on ties,
+#' then descending `m/z` without duplicating the same `y_k` cleavage ordinal.
+#' Attaches an explicit `attr(ions, "warning")` when `2+` fragments are
+#' inspected on an active `2+` precursor (`product m/z < precursor m/z`).
 #'
-#' @return `seqprofile_fragment_ions()` data frame with added logical columns
-#'   `above_precursor_2`, `proline_enhanced`, `recommended`, and integer
-#'   `transition_rank` (`NA` when not recommended).
+#' @return `seqprofile_fragment_ions()` data frame with added columns
+#'   `product_charge`, `above_precursor`, `above_precursor_2`,
+#'   `proline_enhanced`, `recommended`, and `transition_rank`.
 select_targeted_transitions <- function(
   peptide,
   carbamidomethyl = TRUE,
   oxidation = FALSE,
-  charge = 1L,
+  charge = NULL,
+  precursor_charge = 2L,
   max_transitions = 5L,
   product_mz_max = 1500
 ) {
-  ions <- seqprofile_fragment_ions(
-    peptide,
-    carbamidomethyl = carbamidomethyl,
-    oxidation = oxidation,
-    charge = charge
-  )
   masses <- seqprofile_residue_masses(carbamidomethyl, oxidation)
   mono <- seqprofile_mono_mass(peptide, masses)
   mz_2 <- (mono + 2 * SEQPROFILE_PROTON_MONO) / 2
+  mz_3 <- (mono + 3 * SEQPROFILE_PROTON_MONO) / 3
 
+  active_z <- if (
+    !is.null(precursor_charge) &&
+      length(precursor_charge) >= 1L &&
+      !is.na(precursor_charge[1]) &&
+      as.integer(precursor_charge[1]) == 3L
+  ) {
+    3L
+  } else {
+    2L
+  }
+  active_mz <- if (active_z == 3L) mz_3 else mz_2
+
+  charges <- if (is.null(charge)) {
+    if (active_z == 3L) c(1L, 2L) else 1L
+  } else {
+    z_vec <- as.integer(charge)
+    if (length(z_vec) == 0L || anyNA(z_vec) || any(z_vec < 1L)) {
+      seqprofile_abort(
+        "Fragment charge must be 1 or more.",
+        "seqprofile_bad_param"
+      )
+    }
+    sort(unique(z_vec))
+  }
+
+  warning_msg <- if (active_z == 2L && 2L %in% charges) {
+    paste0(
+      "Doubly charged (2+) y-ions of a 2+ precursor always have product m/z < ",
+      "precursor m/z ([M+2H]2+) and experience elevated chemical noise; 1+ y-ions ",
+      "above [M+2H]2+ are recommended."
+    )
+  } else {
+    NULL
+  }
+
+  ions_list <- lapply(charges, function(z) {
+    df <- seqprofile_fragment_ions(
+      peptide,
+      carbamidomethyl = carbamidomethyl,
+      oxidation = oxidation,
+      charge = z
+    )
+    df$product_charge <- as.integer(z)
+    df
+  })
+  ions <- do.call(rbind, ions_list)
+  rownames(ions) <- NULL
+
+  ions$above_precursor <- ions$type == "y" &
+    ions$number >= 3L &
+    ions$mz > active_mz &
+    ions$mz <= product_mz_max
   ions$above_precursor_2 <- ions$type == "y" &
     ions$number >= 3L &
     ions$mz > mz_2 &
@@ -3065,23 +3120,42 @@ select_targeted_transitions <- function(
   ions$recommended <- FALSE
   ions$transition_rank <- NA_integer_
 
-  cand_idx <- which(ions$above_precursor_2)
+  cand_idx <- which(ions$above_precursor)
   if (length(cand_idx) > 0L && max_transitions > 0L) {
-    # Prefer proline-enhanced y-ions first, then higher-mass y-ions
+    # Prefer proline-enhanced y3+ ions first, 1+ over 2+ on ties, then higher m/z
     ord <- cand_idx[order(
       !ions$proline_enhanced[cand_idx],
+      ions$product_charge[cand_idx],
       -ions$mz[cand_idx]
     )]
+    ord <- ord[!duplicated(ions$number[ord])]
     pick <- head(ord, as.integer(max_transitions))
     ions$recommended[pick] <- TRUE
     ions$transition_rank[pick] <- seq_along(pick)
   }
+
   attr(ions, "mz_2") <- mz_2
+  attr(ions, "mz_3") <- mz_3
+  attr(ions, "active_precursor_charge") <- active_z
+  attr(ions, "active_precursor_mz") <- active_mz
+  attr(ions, "warning") <- warning_msg
   ions
 }
 
 #' Stick spectrum highlighting recommended SRM / MRM / PRM transitions.
-plot_targeted_spectrum <- function(ions, mz_2 = attr(ions, "mz_2"), title = NULL) {
+plot_targeted_spectrum <- function(
+  ions,
+  precursor_mz = attr(ions, "active_precursor_mz"),
+  mz_2 = NULL,
+  title = NULL
+) {
+  vline_mz <- if (!is.null(mz_2)) {
+    mz_2
+  } else if (!is.null(precursor_mz)) {
+    precursor_mz
+  } else {
+    attr(ions, "mz_2")
+  }
   ions$series <- ifelse(
     isTRUE(ions$recommended) | ions$recommended,
     "Recommended y-transition",
@@ -3134,10 +3208,10 @@ plot_targeted_spectrum <- function(ions, mz_2 = attr(ions, "mz_2"), title = NULL
     ) +
     ggplot2::labs(title = title, x = "Product m/z", y = "Relative intensity")
 
-  if (!is.null(mz_2) && length(mz_2) == 1L && is.finite(mz_2)) {
+  if (!is.null(vline_mz) && length(vline_mz) == 1L && is.finite(vline_mz)) {
     p <- p +
       ggplot2::geom_vline(
-        xintercept = mz_2,
+        xintercept = vline_mz,
         linetype = "dashed",
         colour = "#1B4965",
         linewidth = 0.6
@@ -3224,6 +3298,7 @@ evaluate_targeted_candidates <- function(
   n_pep <- nrow(pep)
   flanked <- character(n_pep)
   gravy_vec <- rep(NA_real_, n_pep)
+  active_prec_vec <- rep(2L, n_pep)
   n_y_above <- integer(n_pep)
   top_trans <- character(n_pep)
   scores <- numeric(n_pep)
@@ -3303,6 +3378,8 @@ evaluate_targeted_candidates <- function(
 
       in_mz2 <- !is.na(mz2) && mz2 >= cfg$mz_min && mz2 <= cfg$mz_max
       in_mz3 <- !is.na(mz3) && mz3 >= cfg$mz_min && mz3 <= cfg$mz_max
+      active_prec_z <- if (in_mz2 || !in_mz3) 2L else 3L
+      active_prec_vec[idx] <- active_prec_z
       if (!in_mz2 && !in_mz3) {
         critical <- c(
           critical,
@@ -3432,10 +3509,11 @@ evaluate_targeted_candidates <- function(
           sq,
           carbamidomethyl = carbamidomethyl,
           oxidation = oxidation,
-          charge = 1L,
+          charge = NULL,
+          precursor_charge = active_prec_z,
           max_transitions = cfg$max_transitions
         )
-        n_y <- sum(ions$above_precursor_2)
+        n_y <- length(unique(ions$number[ions$above_precursor]))
         n_y_above[idx] <- n_y
         rec <- ions[ions$recommended, ]
         if (nrow(rec) > 0L) {
@@ -3448,7 +3526,7 @@ evaluate_targeted_candidates <- function(
         if (n_y < cfg$min_transitions) {
           critical <- c(
             critical,
-            sprintf("Only %d y-ion(s) > m/z(2+)", n_y)
+            sprintf("Only %d y-ion(s) > m/z(%d+)", n_y, active_prec_z)
           )
           score <- score - 30
         }
@@ -3495,10 +3573,12 @@ evaluate_targeted_candidates <- function(
     mono_mass = pep$mono_mass,
     mz_2 = pep$mz_2,
     mz_3 = pep$mz_3,
+    active_precursor_charge = active_prec_vec,
     gravy = gravy_vec,
     proteotypicity = prot_info$proteotypicity,
     n_proteins = prot_info$n_proteins,
     mapped_proteins = prot_info$mapped_proteins,
+    n_y_above_precursor = n_y_above,
     n_y_above_mz2 = n_y_above,
     top_transitions = top_trans,
     flags = flags_out,
@@ -3527,8 +3607,10 @@ evaluate_targeted_candidates <- function(
 #' Build a Skyline-compatible SRM / MRM / PRM transition list table.
 #'
 #' Exports recommended transitions (`Recommended` and `Conditional` tiers by
-#' default) with 2+ precursor (or 3+ when 2+ is above `mz_max`) and singly
-#' charged `y`-ion product transitions.
+#' default) filtered against the active precursor (`2+`, or `3+` when `mz_2` is
+#' outside `[mz_min, mz_max]` and `mz_3` is inside), with optional paired Heavy
+#' SIS isotope standards (`+8.014199 Da` `[13C6, 15N2]-Lys` / `+10.008269 Da`
+#' `[13C6, 15N4]-Arg`).
 build_targeted_transition_list <- function(
   candidates_df,
   protein_name = "TargetProtein",
@@ -3537,12 +3619,14 @@ build_targeted_transition_list <- function(
   tiers_keep = c("Recommended", "Conditional"),
   max_transitions = 5L,
   mz_min = 350,
-  mz_max = 1250
+  mz_max = 1250,
+  include_heavy_sis = FALSE
 ) {
   empty <- data.frame(
     ProteinName = character(0),
     PeptideSequence = character(0),
     ModifiedSequence = character(0),
+    IsotopeLabelType = character(0),
     Start = integer(0),
     End = integer(0),
     Tier = character(0),
@@ -3569,7 +3653,7 @@ build_targeted_transition_list <- function(
     protein_name <- "TargetProtein"
   }
 
-  mod_seq <- function(sq) {
+  format_mod_seq <- function(sq, heavy = FALSE) {
     out <- sq
     if (isTRUE(carbamidomethyl)) {
       out <- gsub("C", "C[+57.0215]", out, fixed = TRUE)
@@ -3577,7 +3661,17 @@ build_targeted_transition_list <- function(
     if (isTRUE(oxidation)) {
       out <- gsub("M", "M[+15.9949]", out, fixed = TRUE)
     }
-    out
+    delta <- 0
+    if (isTRUE(heavy)) {
+      if (endsWith(sq, "K")) {
+        out <- paste0(out, "[+8.0142]")
+        delta <- SEQPROFILE_HEAVY_LYS_MONO
+      } else if (endsWith(sq, "R")) {
+        out <- paste0(out, "[+10.0083]")
+        delta <- SEQPROFILE_HEAVY_ARG_MONO
+      }
+    }
+    list(modified = out, delta = delta)
   }
 
   rows <- lapply(seq_len(nrow(sub_df)), function(i) {
@@ -3585,12 +3679,25 @@ build_targeted_transition_list <- function(
     if (r$length < 2L || is.na(r$mono_mass)) {
       return(NULL)
     }
+    prec_z <- if (
+      "active_precursor_charge" %in% names(r) &&
+        !is.na(r$active_precursor_charge) &&
+        as.integer(r$active_precursor_charge) == 3L
+    ) {
+      3L
+    } else {
+      in_mz2 <- !is.na(r$mz_2) && r$mz_2 >= mz_min && r$mz_2 <= mz_max
+      in_mz3 <- !is.na(r$mz_3) && r$mz_3 >= mz_min && r$mz_3 <= mz_max
+      if (in_mz2 || !in_mz3) 2L else 3L
+    }
+
     ions <- tryCatch(
       select_targeted_transitions(
         r$sequence,
         carbamidomethyl = carbamidomethyl,
         oxidation = oxidation,
-        charge = 1L,
+        charge = NULL,
+        precursor_charge = prec_z,
         max_transitions = max_transitions
       ),
       error = function(e) NULL
@@ -3604,34 +3711,50 @@ build_targeted_transition_list <- function(
     }
     rec <- rec[order(rec$transition_rank), , drop = FALSE]
 
-    in_mz2 <- !is.na(r$mz_2) && r$mz_2 >= mz_min && r$mz_2 <= mz_max
-    prec_z <- if (in_mz2) 2L else 3L
-    prec_mz <- if (prec_z == 2L) r$mz_2 else r$mz_3
+    base_prec_mz <- if (prec_z == 2L) r$mz_2 else r$mz_3
+    frag_ion_lbl <- paste0(rec$type, rec$number)
 
-    data.frame(
-      ProteinName = rep(protein_name, nrow(rec)),
-      PeptideSequence = rep(r$sequence, nrow(rec)),
-      ModifiedSequence = rep(mod_seq(r$sequence), nrow(rec)),
-      Start = rep(r$start, nrow(rec)),
-      End = rep(r$end, nrow(rec)),
-      Tier = rep(r$tier, nrow(rec)),
-      CandidateRank = rep(r$rank, nrow(rec)),
-      CandidateScore = rep(r$score, nrow(rec)),
-      Proteotypicity = rep(r$proteotypicity, nrow(rec)),
-      PrecursorCharge = rep(prec_z, nrow(rec)),
-      PrecursorMz = rep(round(prec_mz, 4), nrow(rec)),
-      FragmentIon = rec$ion,
-      FragmentSequence = rec$fragment,
-      ProductCharge = rep(1L, nrow(rec)),
-      ProductMz = round(rec$mz, 4),
-      TransitionRank = rec$transition_rank,
-      stringsAsFactors = FALSE
-    )
+    label_modes <- if (isTRUE(include_heavy_sis) && grepl("[KR]$", r$sequence)) {
+      c("light", "heavy")
+    } else {
+      "light"
+    }
+
+    pep_dfs <- lapply(label_modes, function(lbl) {
+      is_heavy <- identical(lbl, "heavy")
+      ms <- format_mod_seq(r$sequence, heavy = is_heavy)
+      prec_mz <- base_prec_mz + ms$delta / prec_z
+      prod_shift <- ifelse(rec$type == "y", ms$delta / rec$product_charge, 0)
+
+      data.frame(
+        ProteinName = rep(protein_name, nrow(rec)),
+        PeptideSequence = rep(r$sequence, nrow(rec)),
+        ModifiedSequence = rep(ms$modified, nrow(rec)),
+        IsotopeLabelType = rep(lbl, nrow(rec)),
+        Start = rep(r$start, nrow(rec)),
+        End = rep(r$end, nrow(rec)),
+        Tier = rep(r$tier, nrow(rec)),
+        CandidateRank = rep(r$rank, nrow(rec)),
+        CandidateScore = rep(r$score, nrow(rec)),
+        Proteotypicity = rep(r$proteotypicity, nrow(rec)),
+        PrecursorCharge = rep(prec_z, nrow(rec)),
+        PrecursorMz = rep(round(prec_mz, 4), nrow(rec)),
+        FragmentIon = frag_ion_lbl,
+        FragmentSequence = rec$fragment,
+        ProductCharge = as.integer(rec$product_charge),
+        ProductMz = round(rec$mz + prod_shift, 4),
+        TransitionRank = rec$transition_rank,
+        stringsAsFactors = FALSE
+      )
+    })
+    do.call(rbind, pep_dfs)
   })
 
   rows <- Filter(Negate(is.null), rows)
   if (length(rows) == 0L) {
     return(empty)
   }
-  do.call(rbind, rows)
+  out_df <- do.call(rbind, rows)
+  rownames(out_df) <- NULL
+  out_df
 }
