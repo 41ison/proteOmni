@@ -6,6 +6,9 @@
 
 **proteOmni** is a comprehensive, unified Shiny-based dashboard for visual quality control (QC), diagnostics, and differential abundance analysis of proteomics results from multiple search engines and acquisition strategies. It centralizes ten specialized modules covering DDA, DIA, and *de novo* sequencing workflows, single-sequence profiling and *in silico* digestion, and targeted proteomics assay design (SRM / MRM / PRM) into a single interactive application, with an in-app *Documentation* page describing the PwrQuant statistical workflow.
 
+> [!TIP]
+> For training purposes, you can find the datasets used in the main manuscript on [Zenodo](https://doi.org/10.5281/zenodo.24692667).
+
 <p align="center">
 <img src="https://github.com/41ison/proteOmni/blob/main/images/proteomni_interface.png" width="700">
 </p>
