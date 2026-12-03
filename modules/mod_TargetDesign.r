@@ -256,7 +256,7 @@ TargetDesign_sidebar_ui <- function(id) {
       ),
       numericInput(
         ns("min_transitions"),
-        "Min y-ions > precursor m/z(2+)",
+        "Min y-ions > precursor m/z",
         value = 3,
         min = 1,
         max = 8,
@@ -306,6 +306,11 @@ TargetDesign_sidebar_ui <- function(id) {
         tagList(icon("download"), " Candidate Table (.tsv)"),
         class = "dl-btn",
         style = "width:100%;text-align:left;margin-bottom:6px;"
+      ),
+      checkboxInput(
+        ns("include_heavy_sis"),
+        "Heavy SIS (+8.014199 Da Lys / +10.008269 Da Arg)",
+        value = FALSE
       ),
       downloadButton(
         ns("download_transitions"),
@@ -446,12 +451,16 @@ TargetDesign_body_ui <- function(id) {
         collapsible = TRUE,
         fluidRow(
           column(
-            4,
+            6,
             radioButtons(
               ns("fragment_charge"),
               "Fragment ion charge",
-              choices = c("1+ (standard SRM/PRM)" = "1", "2+" = "2"),
-              selected = "1",
+              choices = c(
+                "Auto (1+ for 2+; 1+/2+ for 3+)" = "auto",
+                "1+ (standard SRM/PRM)" = "1",
+                "2+" = "2"
+              ),
+              selected = "auto",
               inline = TRUE
             )
           ),
@@ -501,8 +510,8 @@ TargetDesign_body_ui <- function(id) {
                 " Avoid N-terminal Q/E or Cys (spontaneous cyclization), DP bonds (acidic hydrolysis), NG/QG motifs (rapid deamidation), N-X-S/T glycosylation sequons, and oxidation-prone Met/Trp when alternatives exist; internal Cys requires quantitative alkylation."
               ),
               tags$li(
-                tags$strong("Chromatography & Transitions:"),
-                " Moderate hydrophobicity (GRAVY between -2.0 and +1.0) to prevent void-volume elution or vial/column adsorption, C-terminal K/R for heavy SIS standards, and at least 3 singly charged y-ions (y3+) above the 2+ precursor m/z."
+                tags$strong("Chromatography, Transitions & Heavy SIS:"),
+                " Moderate hydrophobicity (GRAVY between -2.0 and +1.0) to prevent void-volume elution or vial/column adsorption, C-terminal K/R for optional Heavy SIS standards (+8.014199 Da [13C6,15N2]-Lys / +10.008269 Da [13C6,15N4]-Arg), and at least 3 y3+ product ions above the active precursor m/z (mz_2 for 2+, mz_3 for 3+) ranked by proline-effect (X-P) + m/z."
               )
             ),
             tags$p(
@@ -909,12 +918,13 @@ TargetDesign_server <- function(id) {
         Start = d$start,
         End = d$end,
         Length = d$length,
+        `Active Precursor` = paste0(d$active_precursor_charge, "+"),
         `m/z (2+)` = round(d$mz_2, 4),
         `m/z (3+)` = round(d$mz_3, 4),
         GRAVY = round(d$gravy, 3),
         Proteotypicity = d$proteotypicity,
         Mapped_Proteins = ifelse(is.na(d$mapped_proteins), "—", d$mapped_proteins),
-        `y > m/z(2+)` = d$n_y_above_mz2,
+        `y > Precursor m/z` = d$n_y_above_precursor,
         Recommended_Transitions = ifelse(
           nzchar(d$top_transitions),
           d$top_transitions,
@@ -987,9 +997,12 @@ TargetDesign_server <- function(id) {
           "Selected peptide is too short or contains non-canonical residues; fragment transitions cannot be computed."
         )
       )
-      z <- suppressWarnings(as.integer(input$fragment_charge %||% 1L))
-      if (is.na(z) || z < 1L) {
-        z <- 1L
+      fc <- as.character(input$fragment_charge %||% "auto")[1]
+      z <- if (identical(fc, "auto") || !nzchar(fc)) {
+        NULL
+      } else {
+        zi <- suppressWarnings(as.integer(fc))
+        if (is.na(zi) || zi < 1L) 1L else zi
       }
       max_tr <- max(1L, as.integer(input$max_transitions %||% 5L))
       ions <- select_targeted_transitions(
@@ -997,6 +1010,7 @@ TargetDesign_server <- function(id) {
         carbamidomethyl = res$digest$params$carbamidomethyl,
         oxidation = res$digest$params$oxidation,
         charge = z,
+        precursor_charge = cand$active_precursor_charge,
         max_transitions = max_tr
       )
       attr(ions, "candidate") <- cand
@@ -1005,6 +1019,11 @@ TargetDesign_server <- function(id) {
 
     output$selected_peptide_banner <- renderUI({
       cand <- selected_candidate()
+      ions <- tryCatch(selected_transitions(), error = function(e) NULL)
+      warn <- if (!is.null(ions)) attr(ions, "warning") else NULL
+      active_z <- as.integer(cand$active_precursor_charge %||% 2L)
+      active_mz <- if (active_z == 3L) cand$mz_3 else cand$mz_2
+
       badge_bg <- switch(
         cand$tier,
         Recommended = "#d4efdf",
@@ -1017,39 +1036,86 @@ TargetDesign_server <- function(id) {
         Conditional = "#7d6608",
         "#922b21"
       )
+
+      sis_tag <- if (isTRUE(input$include_heavy_sis) && grepl("[KR]$", cand$sequence)) {
+        sis_delta <- if (endsWith(cand$sequence, "K")) {
+          SEQPROFILE_HEAVY_LYS_MONO
+        } else {
+          SEQPROFILE_HEAVY_ARG_MONO
+        }
+        tags$span(
+          style = "background:#e8daef;color:#5b2c6f;padding:2px 8px;border-radius:4px;font-weight:700;margin-left:6px;",
+          sprintf(
+            "Heavy SIS [M+%dH]%d+ = %.4f m/z (+%.6f Da)",
+            active_z,
+            active_z,
+            active_mz + sis_delta / active_z,
+            sis_delta
+          )
+        )
+      } else {
+        NULL
+      }
+
+      noise_badge <- if (!is.null(warn) && nzchar(warn)) {
+        tags$div(
+          style = "margin-top:6px;padding:6px 10px;background:#fff3cd;color:#856404;border:1px solid #ffeeba;border-left:4px solid #d39e00;border-radius:4px;font-size:12.5px;",
+          tags$span(
+            style = "background:#dc3545;color:#ffffff;padding:1px 7px;border-radius:3px;font-weight:700;font-size:11.5px;margin-right:8px;",
+            icon("triangle-exclamation"),
+            " Chemical Noise Badge (2+ fragments on 2+ precursor)"
+          ),
+          warn
+        )
+      } else {
+        NULL
+      }
+
       tags$div(
         style = "padding:8px 12px;margin-bottom:8px;background:#f8f9fa;border-radius:6px;font-size:13px;",
-        tags$span(
-          style = sprintf(
-            "background:%s;color:%s;padding:2px 8px;border-radius:4px;font-weight:700;margin-right:8px;",
-            badge_bg,
-            badge_fg
+        tags$div(
+          tags$span(
+            style = sprintf(
+              "background:%s;color:%s;padding:2px 8px;border-radius:4px;font-weight:700;margin-right:8px;",
+              badge_bg,
+              badge_fg
+            ),
+            sprintf("%s (Score %d)", cand$tier, cand$score)
           ),
-          sprintf("%s (Score %d)", cand$tier, cand$score)
+          tags$span(
+            style = "background:#d6eaf8;color:#1b4f72;padding:2px 8px;border-radius:4px;font-weight:700;margin-right:8px;",
+            sprintf("Active Precursor: [M+%dH]%d+ = %.4f m/z", active_z, active_z, active_mz)
+          ),
+          tags$strong(style = "font-family:monospace;font-size:14px;", cand$flanked_sequence),
+          sis_tag,
+          sprintf(
+            "  |  pos %d–%d (%d aa)  |  [M+2H]2+ = %.4f m/z  |  [M+3H]3+ = %.4f m/z  |  %s",
+            cand$start,
+            cand$end,
+            cand$length,
+            cand$mz_2,
+            cand$mz_3,
+            cand$flags
+          )
         ),
-        tags$strong(style = "font-family:monospace;font-size:14px;", cand$flanked_sequence),
-        sprintf(
-          "  |  pos %d–%d (%d aa)  |  [M+2H]2+ = %.4f m/z  |  [M+3H]3+ = %.4f m/z  |  %s",
-          cand$start,
-          cand$end,
-          cand$length,
-          cand$mz_2,
-          cand$mz_3,
-          cand$flags
-        )
+        noise_badge
       )
     })
 
     output$transition_spectrum <- plotly::renderPlotly({
       ions <- selected_transitions()
       cand <- attr(ions, "candidate")
+      active_z <- attr(ions, "active_precursor_charge") %||% 2L
+      active_mz <- attr(ions, "active_precursor_mz") %||% cand$mz_2
       p <- plot_targeted_spectrum(
         ions,
-        mz_2 = attr(ions, "mz_2"),
+        precursor_mz = active_mz,
         title = sprintf(
-          "%s  (dashed line = [M+2H]2+ %.2f m/z)",
+          "%s  (dashed line = [M+%dH]%d+ %.2f m/z)",
           cand$sequence,
-          cand$mz_2
+          active_z,
+          active_z,
+          active_mz
         )
       )
       plotly::ggplotly(p, tooltip = "text") |>
@@ -1059,22 +1125,45 @@ TargetDesign_server <- function(id) {
     output$transition_table <- DT::renderDataTable(
       {
         ions <- selected_transitions()
-        ord <- order(!ions$recommended, ions$transition_rank, ions$type, -ions$number)
+        cand <- attr(ions, "candidate")
+        active_z <- attr(ions, "active_precursor_charge") %||% 2L
+        ord <- order(
+          !ions$recommended,
+          ions$transition_rank,
+          ions$type,
+          ions$product_charge,
+          -ions$number
+        )
         ions <- ions[ord, , drop = FALSE]
+        above_col <- sprintf("Above [M+%dH]%d+", active_z, active_z)
         df <- data.frame(
           Ion = ions$ion,
           Series = ions$type,
+          Charge = paste0(ions$product_charge, "+"),
           Fragment_Sequence = ions$fragment,
           `Product m/z` = round(ions$mz, 4),
-          `Above [M+2H]2+` = ifelse(ions$above_precursor_2, "yes", "no"),
-          `Proline Cleavage` = ifelse(ions$proline_enhanced, "yes", "no"),
-          Recommended = ifelse(
-            ions$recommended,
-            paste0("Transition #", ions$transition_rank),
-            "—"
-          ),
           stringsAsFactors = FALSE,
           check.names = FALSE
+        )
+        if (isTRUE(input$include_heavy_sis) && grepl("[KR]$", cand$sequence)) {
+          sis_delta <- if (endsWith(cand$sequence, "K")) {
+            SEQPROFILE_HEAVY_LYS_MONO
+          } else {
+            SEQPROFILE_HEAVY_ARG_MONO
+          }
+          sis_shift <- ifelse(ions$type == "y", sis_delta / ions$product_charge, 0)
+          df[["Heavy SIS m/z"]] <- ifelse(
+            ions$type == "y",
+            sprintf("%.4f", round(ions$mz + sis_shift, 4)),
+            "—"
+          )
+        }
+        df[[above_col]] <- ifelse(ions$above_precursor, "yes", "no")
+        df[["Proline Cleavage"]] <- ifelse(ions$proline_enhanced, "yes", "no")
+        df[["Recommended"]] <- ifelse(
+          ions$recommended,
+          paste0("Transition #", ions$transition_rank),
+          "—"
         )
         DT::datatable(
           df,
@@ -1121,7 +1210,8 @@ TargetDesign_server <- function(id) {
           tiers_keep = c("Recommended", "Conditional"),
           max_transitions = max_tr,
           mz_min = res$digest$params$mz_min,
-          mz_max = res$digest$params$mz_max
+          mz_max = res$digest$params$mz_max,
+          include_heavy_sis = isTRUE(input$include_heavy_sis)
         )
         data.table::fwrite(tr_df, file = file, sep = "\t", na = "NA")
       }
