@@ -996,8 +996,53 @@ wget https://packages.apache.org/artifactory/arrow/$(lsb_release --id --short | 
 sudo apt install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
 
 ```
+After installing arrow through your package manager, in `R` console run:
+
+```r
+Sys.setenv(ARROW_USE_PKG_CONFIG = "TRUE")
+install.packages("arrow", type = "source")
+```
 
  System dependecies for arrow compiling and work is: `gcc`, `curl`, `openssl`.
+</details>
+
+</details>
+
+<details>
+
+<summary><b>Linux: V8 package not compiling</b></summary>
+
+The complete error is:
+```r
+-----------------------------[ ANTICONF ]-------------------------------
+Configuration failed to find the libv8 engine library. Try installing:
+ * deb: libv8-dev or libnode-dev (Debian / Ubuntu)
+ * rpm: v8-devel (Fedora, EPEL)
+ * brew: v8 (OSX)
+Alternatively, on Linux or MacOS you can set environment variable:
+    DOWNLOAD_STATIC_LIBV8=1
+to automatically download a static build of libv8 (recommended).
+To use a custom libv8, set V8_PKG_CFLAGS and V8_PKG_LIBS manually.
+---------------------------[ ERROR MESSAGE ]----------------------------
+<stdin>:1:10: fatal error: v8.h: No such file or directory
+compilation terminated.
+------------------------------------------------------------------------
+ERROR: configuration failed for package ‘V8’
+```
+
+In your R console, run:
+
+```r
+Sys.setenv(DOWNLOAD_STATIC_LIBV8 = 1)
+install.packages("V8")
+```
+
+Alternatively, follow the instructions provided in the error message and install the appropriate system dependency
+- deb: `libv8-dev` or `libnode-dev` (Debian / Ubuntu)
+- rpm: `v8-devel` (Fedora, EPEL)
+- brew: `v8` (OSX)
+
+
 </details>
 
 <details>
@@ -1023,7 +1068,6 @@ options(browser = "<your default browser>")
 
 This line tells R which browser to open, without it, it doesn't know where to open proteOmni
 
-</details>
 
 ---
 
