@@ -6,7 +6,8 @@
 ##   Prediction Algorithms  pick one to three algorithms, click Predict.
 ##                          Several algorithms give stacked tracks on a shared
 ##                          x axis and a consensus-region table; regions of the
-##                          Eisenberg moment at 100 degrees open a helical wheel
+##                          Eisenberg moment (100 / 102.85 deg) and Lupas COILS
+##                          coiled-coil domains open a helical / heptad wheel
 ##   In Silico Digestion    pick an enzyme (or a custom rule), click Digest
 ## All computation lives in utils_fasta.r (section "SEQUENCE PROFILING");
 ## this file is UI and reactive wiring only.
@@ -516,6 +517,19 @@ SeqProfile_server <- function(id) {
       intersect(input$algorithm, names(registry))
     })
 
+    # HLA-I anchor presets populate the Calis mask input when selected
+    observeEvent(
+      input$mask_preset_immunogenicity_calis,
+      {
+        preset <- input$mask_preset_immunogenicity_calis
+        if (!is.null(preset) && !identical(preset, "custom")) {
+          val <- if (identical(preset, "none")) "" else preset
+          updateTextInput(session, "mask_immunogenicity_calis", value = val)
+        }
+      },
+      ignoreInit = TRUE
+    )
+
     output$param_ui <- renderUI({
       ids <- selected_algorithms()
       if (length(ids) == 0) {
@@ -534,6 +548,12 @@ SeqProfile_server <- function(id) {
         spec <- registry[[id]]
         d <- spec$defaults
         min_w <- if (!is.null(spec$min_window)) spec$min_window else 2
+        max_w <- if (!is.null(spec$max_window)) spec$max_window else NA
+        win_label <- if (!is.na(max_w) && min_w == max_w) {
+          sprintf("Window size (fixed %d aa)", min_w)
+        } else {
+          "Window size (residues)"
+        }
         tags$div(
           tags$div(style = "font-weight:700;margin-bottom:2px;", spec$name),
           # Controls run left to right and wrap; flex-end keeps the inputs
@@ -542,11 +562,12 @@ SeqProfile_server <- function(id) {
             style = "display:flex;flex-wrap:wrap;align-items:flex-end;gap:0 16px;",
             numericInput(
               ns(paste0("window_", id)),
-              "Window size (residues)",
+              win_label,
               value = current("window", id, d$window),
               min = min_w,
+              max = max_w,
               step = 1,
-              width = "180px"
+              width = "185px"
             ),
             if (!is.null(d$pH)) {
               numericInput(
@@ -559,34 +580,180 @@ SeqProfile_server <- function(id) {
                 width = "110px"
               )
             },
+            if (!is.null(d$pKscale)) {
+              selectInput(
+                ns(paste0("pkscale_", id)),
+                "pKa scale",
+                choices = c(
+                  "Lehninger" = "Lehninger",
+                  "Bjellqvist (ExPASy)" = "Bjellqvist",
+                  "EMBOSS" = "EMBOSS",
+                  "Sillero" = "Sillero"
+                ),
+                selected = current("pkscale", id, d$pKscale),
+                width = "185px"
+              )
+            },
+            if (!is.null(d$charge_metric)) {
+              selectInput(
+                ns(paste0("charge_metric_", id)),
+                "Charge metric",
+                choices = c(
+                  "FCR (f+ + f-)" = "fcr",
+                  "NCPR (f+ - f-)" = "ncpr",
+                  "Charge asymmetry" = "asymmetry"
+                ),
+                selected = current("charge_metric", id, d$charge_metric),
+                width = "195px"
+              )
+            },
+            if (!is.null(d$rplc_scale)) {
+              selectInput(
+                ns(paste0("rplc_scale_", id)),
+                "RP-LC C18 scale",
+                choices = c(
+                  "Cowan-Whittaker pH 3.4 (LC-MS)" = "Cowan3.4",
+                  "Cowan-Whittaker pH 7.5 (neutral)" = "Cowan7.5",
+                  "Wilson-Honegger C18" = "Wilson",
+                  "Bull-Breese" = "BullBreese"
+                ),
+                selected = current("rplc_scale", id, d$rplc_scale),
+                width = "250px"
+              )
+            },
+            if (!is.null(d$ss_state)) {
+              selectInput(
+                ns(paste0("ss_state_", id)),
+                "Conformational state",
+                choices = c(
+                  "Alpha-helix (Pa)" = "helix",
+                  "Beta-sheet (Pb)" = "sheet",
+                  "Beta-turn (Pt)" = "turn",
+                  "Random coil (Pc)" = "coil"
+                ),
+                selected = current("ss_state", id, d$ss_state),
+                width = "200px"
+              )
+            },
+            if (!is.null(d$turn_mode)) {
+              selectInput(
+                ns(paste0("turn_mode_", id)),
+                "Turn scoring mode",
+                choices = c(
+                  "Positional 4-mer bend (pt x 10^4)" = "positional",
+                  "1D mean propensity (IEDB Pt)" = "propensity"
+                ),
+                selected = current("turn_mode", id, d$turn_mode),
+                width = "255px"
+              )
+            },
             if (!is.null(d$angle)) {
               selectInput(
                 ns(paste0("angle_", id)),
                 "Rotation angle",
                 choices = c(
-                  "100\u00B0 (alpha-helix)" = "100",
-                  "160\u00B0 (beta-strand)" = "160"
+                  "100\u00B0 (alpha-helix, 3.6/turn)" = "100",
+                  "102.85\u00B0 (coiled-coil heptad, 3.5/turn)" = "102.85",
+                  "120\u00B0 (3_10 / PPII helix)" = "120",
+                  "160\u00B0 (twisted beta-strand)" = "160",
+                  "180\u00B0 (flat beta-strand)" = "180"
                 ),
                 selected = as.character(current("angle", id, d$angle)),
-                width = "200px"
+                width = "260px"
+              )
+            },
+            if (!is.null(d$tm_scale)) {
+              selectInput(
+                ns(paste0("tm_scale_", id)),
+                "Membrane scale",
+                choices = c(
+                  "GES (Engelman)" = "Engelman",
+                  "Wimley-White octanol" = "octanolScale_pH8",
+                  "Wimley-White bilayer interface" = "interfaceScale_pH8"
+                ),
+                selected = current("tm_scale", id, d$tm_scale),
+                width = "230px"
+              )
+            },
+            if (!is.null(d$min_region_len)) {
+              numericInput(
+                ns(paste0("min_region_len_", id)),
+                "Min region length (positions)",
+                value = current("min_region_len", id, d$min_region_len),
+                min = 1,
+                step = 1,
+                width = "205px"
               )
             },
             if (!is.null(d$mask)) {
-              textInput(
-                ns(paste0("mask_", id)),
-                "Masked anchor positions (1-based, 'C' = C-term)",
-                value = current("mask", id, d$mask),
-                placeholder = "e.g. 1,2,C",
-                width = "300px"
+              tagList(
+                selectInput(
+                  ns(paste0("mask_preset_", id)),
+                  "HLA anchor preset",
+                  choices = c(
+                    "Manual / current" = "custom",
+                    "Default / HLA-A*02, B*07 (1,2,C)" = "1,2,C",
+                    "HLA-B*08:01 (1,2,3,5,C)" = "1,2,3,5,C",
+                    "HLA-A*01:01 (1,2,3,C)" = "1,2,3,C",
+                    "Unmasked (score all)" = "none"
+                  ),
+                  selected = current("mask_preset", id, "custom"),
+                  width = "225px"
+                ),
+                textInput(
+                  ns(paste0("mask_", id)),
+                  "Masked anchor positions (1-based, 'C' = C-term)",
+                  value = current("mask", id, d$mask),
+                  placeholder = "e.g. 1,2,C or 1,2,3,5,C",
+                  width = "280px"
+                )
               )
             },
-            numericInput(
-              ns(paste0("threshold_", id)),
-              "Threshold (leave empty for none)",
-              value = current("threshold", id, d$threshold),
-              step = 0.1,
-              width = "220px"
-            )
+            if (!is.null(d$broaden)) {
+              tags$div(
+                style = "margin-bottom:15px;",
+                checkboxInput(
+                  ns(paste0("broaden_", id)),
+                  "Broaden peaks (\u00B14 aa)",
+                  value = isTRUE(current("broaden", id, d$broaden)),
+                  width = "180px"
+                )
+              )
+            },
+            if (!is.null(d$auto_threshold)) {
+              tags$div(
+                style = "margin-bottom:15px;",
+                checkboxInput(
+                  ns(paste0("auto_threshold_", id)),
+                  "Adaptive protein-mean cutoff",
+                  value = isTRUE(current("auto_threshold", id, d$auto_threshold)),
+                  width = "220px"
+                )
+              )
+            },
+            if (!is.null(d$auto_threshold)) {
+              conditionalPanel(
+                condition = sprintf(
+                  "!input['%s']",
+                  ns(paste0("auto_threshold_", id))
+                ),
+                numericInput(
+                  ns(paste0("threshold_", id)),
+                  "Manual threshold (leave empty for none)",
+                  value = current("threshold", id, d$threshold),
+                  step = 0.05,
+                  width = "240px"
+                )
+              )
+            } else {
+              numericInput(
+                ns(paste0("threshold_", id)),
+                "Threshold (leave empty for none)",
+                value = current("threshold", id, d$threshold),
+                step = 0.1,
+                width = "220px"
+              )
+            }
           )
         )
       })
@@ -634,7 +801,16 @@ SeqProfile_server <- function(id) {
             list(
               window = param("window"),
               pH = param("ph"),
+              pKscale = param("pkscale"),
+              charge_metric = param("charge_metric"),
+              rplc_scale = param("rplc_scale"),
+              ss_state = param("ss_state"),
+              turn_mode = param("turn_mode"),
               angle = suppressWarnings(as.numeric(param("angle"))),
+              tm_scale = param("tm_scale"),
+              broaden = param("broaden"),
+              auto_threshold = param("auto_threshold"),
+              min_region_len = param("min_region_len"),
               mask = param("mask"),
               threshold = param("threshold")
             )
@@ -942,12 +1118,17 @@ SeqProfile_server <- function(id) {
         )
       } else if (identical(input$table_view, "profile")) {
         d <- res$profile
+        thr_col <- if (identical(res$direction, "below")) {
+          "Below_Threshold"
+        } else {
+          "Above_Threshold"
+        }
         names(d) <- c(
           "Position",
           "Residue",
           "Window_Sequence",
           "Score",
-          "Above_Threshold"
+          thr_col
         )
       } else {
         d <- res$regions
@@ -978,11 +1159,21 @@ SeqProfile_server <- function(id) {
       )
     })
 
-    # The helical wheel applies to regions of the Eisenberg moment at 100 degrees
+    # Helical / heptad wheel applies to Eisenberg (100 / 102.85 deg) and Lupas COILS
+    is_heptad_wheel <- function(res) {
+      identical(res$algorithm_id, "coiled_coil_lupas") ||
+        (identical(res$algorithm_id, "hmoment_eisenberg") &&
+          isTRUE(abs(res$params$angle - 102.85) < 0.1))
+    }
+
     wheel_available <- reactive({
       res <- result()
-      identical(res$algorithm_id, "hmoment_eisenberg") &&
-        isTRUE(res$params$angle == 100) &&
+      can_wheel <- (identical(res$algorithm_id, "hmoment_eisenberg") &&
+        isTRUE(
+          res$params$angle == 100 || abs(res$params$angle - 102.85) < 0.1
+        )) ||
+        identical(res$algorithm_id, "coiled_coil_lupas")
+      can_wheel &&
         !identical(input$table_view, "profile") &&
         !identical(input$table_view, "consensus")
     })
@@ -1014,24 +1205,38 @@ SeqProfile_server <- function(id) {
       server = FALSE
     )
 
-    # ── Helical wheel of the clicked amphiphilic region ─────────────────────
+    # ── Helical / heptad wheel of the clicked region ────────────────────────
     output$wheel_ui <- renderUI({
       if (!wheel_available()) {
         return(NULL)
       }
+      res <- result()
+      heptad <- is_heptad_wheel(res)
       tags$div(
         style = "margin-top:14px;",
         tags$h4(
           style = "font-weight:700;",
-          "Helical wheel (Schiffer-Edmundson projection)"
+          if (heptad) {
+            "Coiled-coil heptad wheel (3.5 residues/turn, 102.86\u00B0)"
+          } else {
+            "Helical wheel (Schiffer-Edmundson projection)"
+          }
         ),
         tags$p(
           style = "font-size:12.5px;color:#6c757d;",
-          "Click a region in the table to project it down the helix axis (100\u00B0 per residue). Residues are coloured by Eisenberg hydrophobicity and joined in sequence order; the red arrow is the hydrophobic moment and points at the hydrophobic face. Residues 19 onwards sit on outer rings. NOTE: Only applies to alpha-helix."
+          if (heptad) {
+            "Click a region in the table to project it onto the 7-spoke coiled-coil heptad wheel (360\u00B0 / 3.5 = 102.86\u00B0 per residue, 7 residues per ring). Residues are coloured by Eisenberg hydrophobicity so hydrophobic a/d core packing aligns along one face; the red arrow shows the hydrophobic moment vector."
+          } else {
+            "Click a region in the table to project it down the helix axis (100\u00B0 per residue). Residues are coloured by Eisenberg hydrophobicity and joined in sequence order; the red arrow is the hydrophobic moment and points at the hydrophobic face. Residues 19 onwards sit on outer rings. NOTE: Only applies to alpha-helix."
+          }
         ),
         tags$p(
           style = "font-size:12.5px;color:#6c757d;",
-          "Reference: Schiffer M, Edmundson AB. Use of helical wheels to represent the structures of proteins and to identify segments with helical potential. Biophys J. 1967 Mar;7(2):121-35. doi: 10.1016/S0006-3495(67)86579-2."
+          if (heptad) {
+            "Reference: Lupas A, Van Dyke M, Stock J (1991) Science 252:1162-1164; Schiffer M, Edmundson AB (1967) Biophys J 7(2):121-135."
+          } else {
+            "Reference: Schiffer M, Edmundson AB. Use of helical wheels to represent the structures of proteins and to identify segments with helical potential. Biophys J. 1967 Mar;7(2):121-35. doi: 10.1016/S0006-3495(67)86579-2."
+          }
         ),
         plotOutput(ns("wheel_plot"), height = 480)
       )
@@ -1042,16 +1247,30 @@ SeqProfile_server <- function(id) {
       res <- result()
       shiny::validate(shiny::need(
         nrow(res$regions) > 0,
-        "No region to project: enter a threshold for the hydrophobic moment and click Predict."
+        "No region to project: enter a threshold (or lower the cutoff) and click Predict."
       ))
       i <- input$summary_table_rows_selected
       shiny::validate(shiny::need(
         length(i) == 1 && i <= nrow(res$regions),
         "Click a region in the table above to draw its helical wheel."
       ))
-      segment <- seqprofile_wheel_segment(res, i)
+      heptad <- is_heptad_wheel(res)
+      w_len <- if (heptad) 28L else 18L
+      w_angle <- if (heptad) 360 / 3.5 else 100
+      w_ring <- if (heptad) 7L else 18L
+      segment <- seqprofile_wheel_segment(
+        res,
+        i,
+        max_len = 36L,
+        wheel_len = w_len
+      )
       wheel <- tryCatch(
-        seqprofile_helical_wheel(segment$sequence, segment$start, angle = 100),
+        seqprofile_helical_wheel(
+          segment$sequence,
+          segment$start,
+          angle = w_angle,
+          per_ring = w_ring
+        ),
         seqprofile_error = function(e) e
       )
       if (inherits(wheel, "condition")) {
@@ -1059,12 +1278,14 @@ SeqProfile_server <- function(id) {
       }
       attr(wheel, "segment") <- segment
       attr(wheel, "region_id") <- res$regions$region_id[i]
+      attr(wheel, "wheel_len") <- w_len
       wheel
     })
 
     output$wheel_plot <- renderPlot({
       wheel <- wheel_data()
       segment <- attr(wheel, "segment")
+      w_len <- attr(wheel, "wheel_len")
       plot_helical_wheel(
         wheel,
         title = sprintf(
@@ -1078,7 +1299,7 @@ SeqProfile_server <- function(id) {
           segment$sequence,
           attr(wheel, "moment")$uH,
           if (segment$truncated) {
-            " (long region: 18 residues around its peak)"
+            sprintf(" (long region: %d residues around its peak)", w_len)
           } else {
             ""
           }
