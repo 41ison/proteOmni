@@ -750,10 +750,11 @@ All flags are off by default.
 | Flag |     Effect     |    Risk    |
 |------|----------------|------------|
 | `--verbose` | Launches with `shiny.error` and a browser traceback                        | Low               |
-| `--nolock`  | Ignores the lockfile and uses the already installed packages (any version) | High: [see warning](#--nolock) |
+| `--nolock`  | Ignores the lockfile and uses the already installed packages (any version) | High: [see warning](#nolock) |
 
 <details>
 <summary> <code> --verbose </code> </summary>
+
 To debug proteOmni in real time from the terminal, pass the `--verbose` option when launching the app through the terminal. When `--verbose` is used, the following Shiny options are set:
 
 ```r
@@ -773,8 +774,10 @@ options(
 
 </details>
 
+<a id="nolock"></a>
 <details>
 <summary> <code> --nolock </code> </summary>
+
 Disables the lockfile and uses the packages that are already installed (any version). Pass `--nolock` when launching the app from the terminal. The flag sets the following R options:
 
 ```r
@@ -786,11 +789,12 @@ options(
 ```
 
 > [!WARNING]
-> `--nolock` bypasses the lockfile, so the app runs against whatever package versions are already installed and does not install any packages automatically.
+> `--nolock` bypasses the lockfile, so the app runs against whatever package versions are already installed and does not install the locked dependencies at startup.
 >
 > - **Compatibility:** future package updates may introduce version conflicts or break the app.
 > - **Reproducibility:** results may differ across machines, because versions are no longer pinned.
 > - **Missing dependencies:** if a required package is not installed, the app will fail to start.
+> - **On-demand installs:** PwrQuant still installs a missing OrgDb annotation package when you run GO enrichment, using `BiocManager::install()` at the current Bioconductor version instead of the pinned snapshot.
 >
 > Recommended only if you manage your own `R` library and can troubleshoot dependency issues.
 </details>
@@ -798,7 +802,7 @@ options(
 ### Example
 
 ```bash
-C:\path\to\proteOmni> ./proteOmni_Windows.bat --nolock
+C:\path\to\proteOmni> ./proteOmni_Windows.bat --verbose
 ```
 
 ---
@@ -1006,8 +1010,6 @@ install.packages("arrow", type = "source")
  System dependecies for arrow compiling and work is: `gcc`, `curl`, `openssl`.
 </details>
 
-</details>
-
 <details>
 
 <summary><b>Linux: V8 package not compiling</b></summary>
@@ -1068,6 +1070,7 @@ options(browser = "<your default browser>")
 
 This line tells R which browser to open, without it, it doesn't know where to open proteOmni
 
+</details>
 
 ---
 
