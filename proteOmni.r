@@ -66,7 +66,14 @@ writeLines(
     paste0("Working directory: ", getwd()),
     paste0(
       "Package snapshot (proteOmni.lock): ",
-      getOption("proteOmni.snapshot", "unknown")
+      getOption(
+        "proteOmni.snapshot",
+        if (isTRUE(getOption("proteOmni.nolock"))) {
+          "none (--nolock)"
+        } else {
+          "unknown"
+        }
+      )
     ),
     "",
     "=== Loaded Package Versions ==="

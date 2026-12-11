@@ -743,14 +743,19 @@ whoami@PC proteOmni % ./proteOmni_MacOS.command [option]
 [whoami@PC path/for/proteOmni] ./proteOmni_MacOS.command [option]
 ```
 
+## Launch options
 
-### Options
+All flags are off by default.
 
-| Option | Description |
-|---|---|
-| `--verbose` | Enables Shiny debugging mode (see below). |
+| Flag |     Effect     |    Risk    |
+|------|----------------|------------|
+| `--verbose` | Launches with `shiny.error` and a browser traceback                        | Low               |
+| `--nolock`  | Ignores the lockfile and uses the already installed packages (any version) | High: [see warning](#nolock) |
 
-To debug proteOmni in real time from the terminal, pass the `--verbose` option when launching the app. When `--verbose` is used, the following Shiny options are set:
+<details>
+<summary> <code> --verbose </code> </summary>
+
+To debug proteOmni in real time from the terminal, pass the `--verbose` option when launching the app through the terminal. When `--verbose` is used, the following Shiny options are set:
 
 ```r
 options(
@@ -762,13 +767,39 @@ options(
     shiny.trace = TRUE
     )
 ```
-### What `--verbose` does
 
 - `shiny.error`: when an error occurs, prints the call stack (`traceback(3)`) and opens the interactive debugger (`browser()`);
 - `shiny.fullstacktrace`: shows the full stack trace, including Shiny's internal calls;
 - `shiny.trace`: logs all messages exchanged between the app and the browser (very verbose).
 
-### Running in debug mode
+</details>
+
+<a id="nolock"></a>
+<details>
+<summary> <code> --nolock </code> </summary>
+
+Disables the lockfile and uses the packages that are already installed (any version). Pass `--nolock` when launching the app from the terminal. The flag sets the following R options:
+
+```r
+options(
+      proteOmni.nolock = TRUE,
+      proteOmni.repos = NULL,
+      proteOmni.snapshot = NULL
+   )
+```
+
+> [!WARNING]
+> `--nolock` bypasses the lockfile, so the app runs against whatever package versions are already installed and does not install the locked dependencies at startup.
+>
+> - **Compatibility:** future package updates may introduce version conflicts or break the app.
+> - **Reproducibility:** results may differ across machines, because versions are no longer pinned.
+> - **Missing dependencies:** if a required package is not installed, the app will fail to start.
+> - **On-demand installs:** PwrQuant still installs a missing OrgDb annotation package when you run GO enrichment, using `BiocManager::install()` at the current Bioconductor version instead of the pinned snapshot.
+>
+> Recommended only if you manage your own `R` library and can troubleshoot dependency issues.
+</details>
+
+### Example
 
 ```bash
 C:\path\to\proteOmni> ./proteOmni_Windows.bat --verbose
@@ -969,8 +1000,51 @@ wget https://packages.apache.org/artifactory/arrow/$(lsb_release --id --short | 
 sudo apt install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
 
 ```
+After installing arrow through your package manager, in `R` console run:
+
+```r
+Sys.setenv(ARROW_USE_PKG_CONFIG = "TRUE")
+install.packages("arrow", type = "source")
+```
 
  System dependecies for arrow compiling and work is: `gcc`, `curl`, `openssl`.
+</details>
+
+<details>
+
+<summary><b>Linux: V8 package not compiling</b></summary>
+
+The complete error is:
+```r
+-----------------------------[ ANTICONF ]-------------------------------
+Configuration failed to find the libv8 engine library. Try installing:
+ * deb: libv8-dev or libnode-dev (Debian / Ubuntu)
+ * rpm: v8-devel (Fedora, EPEL)
+ * brew: v8 (OSX)
+Alternatively, on Linux or MacOS you can set environment variable:
+    DOWNLOAD_STATIC_LIBV8=1
+to automatically download a static build of libv8 (recommended).
+To use a custom libv8, set V8_PKG_CFLAGS and V8_PKG_LIBS manually.
+---------------------------[ ERROR MESSAGE ]----------------------------
+<stdin>:1:10: fatal error: v8.h: No such file or directory
+compilation terminated.
+------------------------------------------------------------------------
+ERROR: configuration failed for package ‘V8’
+```
+
+In your R console, run:
+
+```r
+Sys.setenv(DOWNLOAD_STATIC_LIBV8 = 1)
+install.packages("V8")
+```
+
+Alternatively, follow the instructions provided in the error message and install the appropriate system dependency
+- deb: `libv8-dev` or `libnode-dev` (Debian / Ubuntu)
+- rpm: `v8-devel` (Fedora, EPEL)
+- brew: `v8` (OSX)
+
+
 </details>
 
 <details>
