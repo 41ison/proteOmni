@@ -20,7 +20,20 @@
 ## Sourced by run.R before Shiny is loaded, and defensively by proteOmni.r so
 ## that launching the app directly from an IDE still works.
 
-if (!isTRUE(getOption("proteOmni.bootstrapped"))) {
+.omni_nolock <- "--nolock" %in% commandArgs(trailingOnly = TRUE)
+
+if (.omni_nolock) {
+  message(
+    "[proteOmni] --nolock activated, skipping lockfile, using installed packages"
+  )
+  options(
+    proteOmni.nolock = TRUE,
+    proteOmni.repos = NULL,
+    proteOmni.snapshot = NULL
+  )
+}
+
+if (!.omni_nolock && !isTRUE(getOption("proteOmni.bootstrapped"))) {
   local({
     # ── Locate the lockfile ────────────────────────────────────────────────
     .omni_dir <- getwd()
