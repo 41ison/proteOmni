@@ -913,17 +913,32 @@ compute_ibaq <- function(
 # ═══════════════════════════════════════════════════════════════════════════════
 # Sliding-window profiles of a single protein / peptide sequence.
 #
-# SCALE PROVENANCE: every score in this section is computed by a function of
-# the CRAN package Peptides (called as Peptides::fn(), never attached, because
-# it exports names such as charge(), pI() and mw()). No amino-acid scale value,
-# pKa constant or weighting factor is defined here. The only numbers below are
-# user-editable parameter defaults (window size, pH, rotation angle, threshold).
-#
-# Not implemented, because Peptides does not provide them and their tables
-# would have to be entered by hand: Karplus-Schulz flexibility, von Heijne
-# transmembrane, Emini surface probability, Chou-Fasman, Jameson-Wolf
-# antigenicity, Sette MHC-II. Add one entry to seqprofile_registry() per
-# algorithm when a verified source is available.
+# SCALE PROVENANCE: algorithms in this section combine verified functions from
+# the CRAN package Peptides (called as Peptides::fn(), never attached) with
+# primary-literature / AAindex / IEDB / EMBOSS reference tables:
+#   - Henderson-Hasselbalch pKa scales (Lehninger, Bjellqvist, EMBOSS, Sillero)
+#   - Kyte & Doolittle (1982) hydropathy; Hopp & Woods (1981) hydrophilicity
+#   - Parker, Guo & Hodges (1986) HPLC hydrophilicity (IEDB)
+#   - Emini et al. (1985) fractional surface probability (IEDB)
+#   - Karplus & Schulz (1985) 3-table neighbor-conditioned flexibility
+#     (AAindex KARP850101, KARP850102, KARP850103)
+#   - Chou & Fasman (1978) conformational parameters (CHOP780201-03) and
+#     4-position beta-turn bend frequencies (f_i .. f_{i+3})
+#   - Deleage & Roux (1987) 4-state secondary-structure propensities
+#     (AAindex DELR870101-04; ExPASy ProtScale)
+#   - Jameson & Wolf (1988) 5-component composite Antigenic Index
+#   - Kolaskar & Tongaonkar (1990) semi-empirical B-cell antigenicity (IEDB)
+#   - Calis et al. (2013) MHC-I T-cell immunogenicity (IEDB)
+#   - von Heijne (1992) TopPred trapezoidal TM hydropathy & positive-inside rule
+#   - von Heijne (1986) eukaryotic (-13..+2) signal-peptidase PWM (EMBOSS Esig.euk)
+#   - Lupas, Van Dyke & Stock (1991) COILS heptad matrix & Gaussian probability
+#     (EMBOSS Epepcoil.dat / pepcoil)
+#   - Prilusky et al. (2005) / Uversky et al. (2000) FoldIndex IDR boundary
+#   - Campen et al. (2008) TOP-IDP intrinsic disorder propensity scale
+#   - Wootton & Federhen (1993) SEG local Shannon sequence entropy
+#   - Conchillo-Sole et al. (2007) AGGRESCAN a3v/a4v aggregation propensity
+#   - Das & Pappu (2013) FCR / NCPR / charge asymmetry & diagram of states
+#   - Boman (2003) protein-binding potential & RP-LC C18 retention (Peptides)
 
 SEQPROFILE_AA <- strsplit("ACDEFGHIKLMNPQRSTVWY", "")[[1]]
 
@@ -991,12 +1006,14 @@ clean_protein_sequence <- function(raw_text) {
 
 #' Sliding windows along a sequence.
 #'
-#' The reported position is the window centre, `start + (window - 1) %/% 2`.
-#' For an even window this is the residue just left of the midpoint (window 6
-#' starting at residue 1 is reported at position 3).
+#' By default the reported position is the window centre,
+#' `start + (window - 1) %/% 2` (for an even window, the residue just left of
+#' the midpoint). Directional motif matrices such as signal-peptidase cleavage
+#' PWMs may supply `anchor_offset` (`0 <= anchor_offset < window`) to report the
+#' score at a specific functional site within each window (e.g. residue `-1`).
 #'
 #' @return data.frame(position, residue, window_seq), one row per window.
-seqprofile_windows <- function(sequence, window) {
+seqprofile_windows <- function(sequence, window, anchor_offset = NULL) {
   n <- nchar(sequence)
   if (n < window) {
     seqprofile_abort(
@@ -1009,7 +1026,12 @@ seqprofile_windows <- function(sequence, window) {
     )
   }
   starts <- seq_len(n - window + 1L)
-  centre <- starts + (window - 1L) %/% 2L
+  offset <- if (is.null(anchor_offset)) {
+    (window - 1L) %/% 2L
+  } else {
+    as.integer(anchor_offset)
+  }
+  centre <- starts + offset
   data.frame(
     position = as.integer(centre),
     residue = substring(sequence, centre, centre),
@@ -1023,15 +1045,20 @@ seqprofile_windows <- function(sequence, window) {
 #' @param profile_df data.frame with `position`, `residue` and `score`, one row
 #'   per consecutive position.
 #' @param threshold Numeric cutoff; `NA` returns no regions.
-#' @param direction "above" keeps `score >= threshold`, "below" keeps
-#'   `score <= threshold`. Positions with an `NA` score end a region.
+#' @param direction "above" keeps `score >= threshold` (or `>` when
+#'   `inclusive = FALSE`), "below" keeps `score <= threshold` (or `<` when
+#'   `inclusive = FALSE`). Positions with an `NA` score end a region.
+#' @param inclusive Logical; when `FALSE`, exact equality with `threshold` does
+#'   not trigger a region (used so neutral `0.0` segments are not called net
+#'   positive/negative).
 #' @return data.frame(region_id, start, end, length, sequence, peak_pos,
 #'   peak_score, mean_score, note). `sequence` is the run of window-centre
 #'   residues from `start` to `end`.
 extract_profile_regions <- function(
   profile_df,
   threshold,
-  direction = "above"
+  direction = "above",
+  inclusive = TRUE
 ) {
   direction <- match.arg(direction, c("above", "below"))
   empty <- data.frame(
@@ -1050,8 +1077,12 @@ extract_profile_regions <- function(
     return(empty)
   }
   score <- profile_df$score
-  hit <- !is.na(score) &
-    (if (direction == "above") score >= threshold else score <= threshold)
+  cmp <- if (direction == "above") {
+    if (isTRUE(inclusive)) score >= threshold else score > threshold
+  } else {
+    if (isTRUE(inclusive)) score <= threshold else score < threshold
+  }
+  hit <- !is.na(score) & cmp
   if (!any(hit)) {
     return(empty)
   }
@@ -1157,8 +1188,23 @@ SEQPROFILE_SCALE_PARKER <- c(
   Y = -1.9
 )
 
-# Chou & Fasman (1978) Adv Enzymol Relat Areas Mol Biol 47:45-148 (beta-turn P_t).
-# Source: IEDB B-Cell Analysis Resource (tools.iedb.org/bcell/help/).
+# Chou & Fasman (1978) Adv Enzymol Relat Areas Mol Biol 47:45-148.
+# Conformational parameters P_alpha (CHOP780201), P_beta (CHOP780202), P_turn
+# (CHOP780203 / IEDB), and 4-position beta-turn bend frequencies f_i..f_{i+3}.
+SEQPROFILE_SCALE_CHOU_FASMAN_ALPHA <- c(
+  A = 1.42, C = 0.70, D = 1.01, E = 1.51, F = 1.13,
+  G = 0.57, H = 1.00, I = 1.08, K = 1.14, L = 1.21,
+  M = 1.45, N = 0.67, P = 0.57, Q = 1.11, R = 0.98,
+  S = 0.77, T = 0.83, V = 1.06, W = 1.08, Y = 0.69
+)
+
+SEQPROFILE_SCALE_CHOU_FASMAN_BETA <- c(
+  A = 0.83, C = 1.19, D = 0.54, E = 0.37, F = 1.38,
+  G = 0.75, H = 0.87, I = 1.60, K = 0.74, L = 1.30,
+  M = 1.05, N = 0.89, P = 0.55, Q = 1.10, R = 0.93,
+  S = 0.75, T = 1.19, V = 1.70, W = 1.37, Y = 1.47
+)
+
 SEQPROFILE_SCALE_CHOU_FASMAN_TURN <- c(
   A = 0.66,
   C = 1.19,
@@ -1181,6 +1227,170 @@ SEQPROFILE_SCALE_CHOU_FASMAN_TURN <- c(
   W = 0.96,
   Y = 1.14
 )
+
+SEQPROFILE_MATRIX_CHOU_FASMAN_BEND <- rbind(
+  A = c(0.060, 0.076, 0.035, 0.058),
+  R = c(0.070, 0.106, 0.099, 0.085),
+  D = c(0.147, 0.110, 0.179, 0.081),
+  N = c(0.161, 0.083, 0.191, 0.091),
+  C = c(0.149, 0.050, 0.117, 0.128),
+  E = c(0.056, 0.060, 0.077, 0.064),
+  Q = c(0.074, 0.098, 0.037, 0.098),
+  G = c(0.102, 0.085, 0.190, 0.152),
+  H = c(0.140, 0.047, 0.093, 0.054),
+  I = c(0.043, 0.034, 0.013, 0.056),
+  L = c(0.061, 0.025, 0.036, 0.070),
+  K = c(0.055, 0.115, 0.072, 0.095),
+  M = c(0.068, 0.082, 0.014, 0.055),
+  F = c(0.059, 0.041, 0.065, 0.065),
+  P = c(0.102, 0.301, 0.034, 0.068),
+  S = c(0.120, 0.139, 0.125, 0.106),
+  T = c(0.086, 0.108, 0.065, 0.079),
+  W = c(0.077, 0.013, 0.064, 0.167),
+  Y = c(0.082, 0.065, 0.114, 0.125),
+  V = c(0.062, 0.048, 0.028, 0.053)
+)
+
+# Deleage & Roux (1987) Protein Eng 1(4):289-294 (AAindex DELR870101-04; ExPASy).
+SEQPROFILE_SCALE_DR_HELIX <- c(
+  A = 1.489, R = 1.224, N = 0.772, D = 0.924, C = 0.966,
+  Q = 1.164, E = 1.504, G = 0.510, H = 1.003, I = 1.003,
+  L = 1.236, K = 1.172, M = 1.363, F = 1.195, P = 0.492,
+  S = 0.739, T = 0.785, W = 1.090, Y = 0.787, V = 0.990
+)
+
+SEQPROFILE_SCALE_DR_SHEET <- c(
+  A = 0.709, R = 0.920, N = 0.604, D = 0.541, C = 1.191,
+  Q = 0.840, E = 0.567, G = 0.657, H = 0.863, I = 1.799,
+  L = 1.261, K = 0.721, M = 1.210, F = 1.393, P = 0.354,
+  S = 0.928, T = 1.221, W = 1.306, Y = 1.266, V = 1.965
+)
+
+SEQPROFILE_SCALE_DR_COIL <- c(
+  A = 0.824, R = 0.893, N = 1.167, D = 1.197, C = 0.953,
+  Q = 0.947, E = 0.761, G = 1.251, H = 1.068, I = 0.886,
+  L = 0.810, K = 0.897, M = 0.810, F = 0.797, P = 1.540,
+  S = 1.130, T = 1.148, W = 0.941, Y = 1.109, V = 0.772
+)
+
+SEQPROFILE_SCALE_DR_TURN <- c(
+  A = 0.788, R = 0.912, N = 1.572, D = 1.197, C = 0.965,
+  Q = 0.997, E = 1.149, G = 1.860, H = 0.970, I = 0.240,
+  L = 0.670, K = 1.302, M = 0.436, F = 0.624, P = 1.415,
+  S = 1.316, T = 0.739, W = 0.546, Y = 0.895, V = 0.490
+)
+
+# Kyte & Doolittle (1982) J Mol Biol 157:105-132 hydropathy scale.
+SEQPROFILE_SCALE_KD <- c(
+  A = 1.8, R = -4.5, N = -3.5, D = -3.5, C = 2.5,
+  Q = -3.5, E = -3.5, G = -0.4, H = -3.2, I = 4.5,
+  L = 3.8, K = -3.9, M = 1.9, F = 2.8, P = -1.6,
+  S = -0.8, T = -0.7, W = -0.9, Y = -1.3, V = 4.2
+)
+
+# Campen et al. (2008) Protein Pept Lett 15(9):956-963 TOP-IDP disorder scale.
+SEQPROFILE_SCALE_TOP_IDP <- c(
+  W = -0.884, F = -0.697, Y = -0.510, I = -0.486, M = -0.397,
+  L = -0.326, V = -0.121, N = 0.007, C = 0.020, T = 0.059,
+  A = 0.060, G = 0.166, R = 0.180, D = 0.192, H = 0.303,
+  Q = 0.318, S = 0.341, K = 0.586, E = 0.736, P = 0.987
+)
+
+# Conchillo-Sole et al. (2007) BMC Bioinformatics 8:65 AGGRESCAN a3v scale.
+SEQPROFILE_SCALE_AGGRESCAN <- c(
+  I = 1.822, F = 1.754, V = 1.594, L = 1.380, Y = 1.159,
+  W = 1.037, M = 0.910, C = 0.604, A = -0.036, T = -0.159,
+  S = -0.294, P = -0.334, G = -0.371, H = -0.485, K = -0.584,
+  Q = -0.593, R = -0.608, D = -0.637, N = -0.642, E = -0.724
+)
+
+# Henderson-Hasselbalch pKa sets matching Peptides / primary literature.
+SEQPROFILE_PK_SCALES <- list(
+  Lehninger = list(
+    nterm = 9.69, cterm = 2.34,
+    acid = c(D = 3.65, E = 4.25, C = 8.18, Y = 10.07),
+    base = c(H = 6.00, K = 10.53, R = 12.48)
+  ),
+  Bjellqvist = list(
+    nterm = 7.50, cterm = 3.55,
+    acid = c(D = 4.05, E = 4.45, C = 9.00, Y = 10.00),
+    base = c(H = 5.98, K = 10.00, R = 12.00)
+  ),
+  EMBOSS = list(
+    nterm = 8.60, cterm = 3.60,
+    acid = c(D = 3.90, E = 4.10, C = 8.50, Y = 10.10),
+    base = c(H = 6.50, K = 10.80, R = 12.50)
+  ),
+  Sillero = list(
+    nterm = 8.20, cterm = 3.20,
+    acid = c(D = 4.00, E = 4.50, C = 9.00, Y = 10.00),
+    base = c(H = 6.40, K = 10.40, R = 12.00)
+  )
+)
+
+# Lupas, Van Dyke & Stock (1991) Science 252:1162-1164 Table 1 / EMBOSS Epepcoil.dat
+# heptad propensities across registers a..g.
+SEQPROFILE_MATRIX_LUPAS_MTK <- rbind(
+  L = c(3.167, 0.297, 0.398, 3.902, 0.585, 0.501, 0.483),
+  I = c(2.597, 0.098, 0.345, 0.894, 0.514, 0.471, 0.431),
+  V = c(1.665, 0.403, 0.386, 0.949, 0.211, 0.342, 0.360),
+  M = c(2.240, 0.370, 0.480, 1.409, 0.541, 0.772, 0.663),
+  F = c(0.531, 0.076, 0.403, 0.662, 0.189, 0.106, 0.013),
+  Y = c(1.417, 0.090, 0.122, 1.659, 0.190, 0.130, 0.155),
+  G = c(0.045, 0.275, 0.578, 0.216, 0.211, 0.426, 0.156),
+  A = c(1.297, 1.551, 1.084, 2.612, 0.377, 1.248, 0.877),
+  K = c(1.375, 2.639, 1.763, 0.191, 1.815, 1.961, 2.795),
+  R = c(0.659, 1.163, 1.210, 0.031, 1.358, 1.937, 1.798),
+  H = c(0.347, 0.275, 0.679, 0.395, 0.294, 0.579, 0.213),
+  E = c(0.262, 3.496, 3.108, 0.998, 5.685, 2.494, 3.048),
+  D = c(0.030, 2.352, 2.268, 0.237, 0.663, 1.620, 1.448),
+  Q = c(0.179, 2.114, 1.778, 0.631, 2.550, 1.578, 2.526),
+  N = c(0.835, 1.475, 1.534, 0.039, 1.722, 2.456, 2.280),
+  S = c(0.382, 0.583, 1.052, 0.419, 0.525, 0.916, 0.628),
+  T = c(0.169, 0.702, 0.955, 0.654, 0.791, 0.843, 0.647),
+  C = c(0.824, 0.022, 0.308, 0.152, 0.180, 0.156, 0.044),
+  W = c(0.240, 0.000, 0.000, 0.456, 0.019, 0.000, 0.000),
+  P = c(0.000, 0.008, 0.000, 0.013, 0.000, 0.000, 0.000)
+)
+colnames(SEQPROFILE_MATRIX_LUPAS_MTK) <- c("a", "b", "c", "d", "e", "f", "g")
+
+# von Heijne (1986) Nucleic Acids Res 14(11):4683-4690 / EMBOSS Esig.euk:
+# counts across positions -13..-1, +1..+2 (15 columns, N = 161 eukaryotic signal
+# sequences) plus expected background count in column 16.
+SEQPROFILE_ESIG_EUK_RAW <- rbind(
+  A = c(16, 13, 14, 15, 20, 18, 18, 17, 25, 15, 47,  6, 80, 18,  6, 14.5),
+  C = c( 3,  6,  9,  7,  9, 14,  6,  8,  5,  6, 19,  3,  9,  8,  3,  4.5),
+  D = c( 0,  0,  0,  0,  0,  0,  0,  0,  5,  3,  0,  5,  0, 10, 11,  8.9),
+  E = c( 0,  0,  0,  1,  0,  0,  0,  0,  3,  7,  0,  7,  0, 13, 14, 10.0),
+  F = c(13,  9, 11, 11,  6,  7, 18, 13,  4,  5,  0, 13,  0,  6,  4,  5.6),
+  G = c( 4,  4,  3,  6,  3, 13,  3,  2, 19, 34,  5,  7, 39, 10,  7, 12.1),
+  H = c( 0,  0,  0,  0,  0,  1,  1,  0,  5,  0,  0,  6,  0,  4,  2,  3.4),
+  I = c(15, 15,  8,  6, 11,  5,  4,  8,  5,  1, 10,  5,  0,  8,  7,  7.4),
+  K = c( 0,  0,  0,  1,  0,  0,  1,  0,  0,  4,  0,  2,  0, 11,  9, 11.3),
+  L = c(71, 68, 72, 79, 78, 45, 64, 49, 10, 23,  8, 20,  1,  8,  4, 12.1),
+  M = c( 0,  3,  7,  4,  1,  6,  2,  2,  0,  0,  0,  1,  0,  1,  2,  2.7),
+  N = c( 0,  1,  0,  1,  1,  0,  0,  0,  3,  3,  0, 10,  0,  4,  7,  7.1),
+  P = c( 2,  0,  2,  0,  0,  4,  1,  8, 20, 14,  0,  1,  3,  0, 22,  7.4),
+  Q = c( 0,  0,  0,  1,  0,  6,  1,  0, 10,  8,  0, 18,  3, 19, 10,  6.3),
+  R = c( 2,  0,  0,  0,  0,  1,  0,  0,  7,  4,  0, 15,  0, 12,  9,  7.6),
+  S = c( 9,  3,  8,  6, 13, 10, 15, 16, 26, 11, 23, 17, 20, 15, 10, 11.4),
+  T = c( 2, 10,  5,  4,  5, 13,  7,  7, 12,  6, 17,  8,  6,  3, 10,  9.7),
+  V = c(20, 25, 15, 18, 13, 15, 11, 27,  0, 12, 32,  3,  0,  8, 17, 11.1),
+  W = c( 4,  3,  3,  1,  1,  2,  6,  3,  1,  3,  0,  9,  0,  2,  0,  1.8),
+  Y = c( 0,  1,  4,  0,  0,  1,  3,  1,  1,  2,  0,  5,  0,  1,  7,  5.6)
+)
+
+SEQPROFILE_PWM_SIGNAL_VH <- local({
+  counts <- SEQPROFILE_ESIG_EUK_RAW[, 1:15]
+  expect <- SEQPROFILE_ESIG_EUK_RAW[, 16]
+  for (j in seq_len(15L)) {
+    zeros <- counts[, j] == 0
+    # von Heijne (1986) / EMBOSS sigcleave zero pseudocount rule:
+    # critical (-3, -1) positions (cols 11, 13) set ratio to 1/161; others count = 1
+    counts[zeros, j] <- if (j %in% c(11L, 13L)) expect[zeros] / 161 else 1.0
+  }
+  log(counts / expect)
+})
 
 # Calis et al. (2013) PLoS Comput Biol 9(10):e1003266 (Table 2 & IEDB Class I
 # Immunogenicity). Logarithmic amino-acid enrichment scores and nonamer
@@ -1272,9 +1482,78 @@ score_parker_hydrophilicity <- function(window_seq) {
   seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_PARKER)
 }
 
-#' Chou & Fasman (1978) beta-turn propensity score per window.
-score_chou_fasman_turn <- function(window_seq) {
-  seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_CHOU_FASMAN_TURN)
+#' Chou & Fasman (1978) beta-turn score per window.
+#'
+#' `turn_mode = "propensity"` returns the window mean of single-residue P_t
+#' (IEDB sliding-window convention). `turn_mode = "positional"` evaluates the
+#' 4-residue Chou-Fasman positional bend product `p_t * 1e4 = f_i * f_{i+1} *
+#' f_{i+2} * f_{i+3} * 1e4` on each tetrapeptide (or the centred tetrapeptide
+#' of a longer window), where values > 0.75 exceed Chou & Fasman's bend cutoff.
+score_chou_fasman_turn <- function(window_seq, turn_mode = "propensity") {
+  turn_mode <- match.arg(turn_mode, c("propensity", "positional"))
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  if (identical(turn_mode, "propensity")) {
+    return(seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_CHOU_FASMAN_TURN))
+  }
+  bend_mat <- SEQPROFILE_MATRIX_CHOU_FASMAN_BEND
+  vapply(
+    strsplit(toupper(window_seq), "", fixed = TRUE),
+    function(aa) {
+      w <- length(aa)
+      if (w < 4L) {
+        seqprofile_abort(
+          "Positional Chou-Fasman beta-turn scoring requires a window of at least 4 residues.",
+          "seqprofile_bad_param"
+        )
+      }
+      off <- (w - 4L) %/% 2L
+      sub4 <- aa[(1L + off):(4L + off)]
+      r_idx <- match(sub4, rownames(bend_mat))
+      if (anyNA(r_idx)) {
+        return(NA_real_)
+      }
+      prod(bend_mat[cbind(r_idx, 1:4)]) * 1e4
+    },
+    numeric(1),
+    USE.NAMES = FALSE
+  )
+}
+
+#' Annotate positional Chou-Fasman beta-turn regions with conformational competition.
+annotate_chou_fasman_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  if (!identical(params$turn_mode, "positional")) {
+    return(rep("Predicted beta-turn region (mean Pt)", nrow(regions)))
+  }
+  n <- nchar(sequence)
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      pk <- regions$peak_pos[i]
+      s4 <- max(1L, min(pk - 1L, n - 3L))
+      tetra <- substring(sequence, s4, min(n, s4 + 3L))
+      aa <- strsplit(tetra, "", fixed = TRUE)[[1]]
+      pt <- mean(SEQPROFILE_SCALE_CHOU_FASMAN_TURN[aa])
+      pa <- mean(SEQPROFILE_SCALE_CHOU_FASMAN_ALPHA[aa])
+      pb <- mean(SEQPROFILE_SCALE_CHOU_FASMAN_BETA[aa])
+      if (isTRUE(pt > 1.0 && pt > pa && pt > pb)) {
+        sprintf(
+          "Confirmed Chou-Fasman beta-turn (%s, %d-%d; Pt=%.2f > Pa=%.2f, Pb=%.2f)",
+          tetra, s4, s4 + length(aa) - 1L, pt, pa, pb
+        )
+      } else {
+        sprintf(
+          "Positional bend candidate (%s, %d-%d; Pt=%.2f, Pa=%.2f, Pb=%.2f)",
+          tetra, s4, s4 + length(aa) - 1L, pt, pa, pb
+        )
+      }
+    },
+    character(1)
+  )
 }
 
 #' Parse a comma/space-separated mask specification (1-based indices or "C" for
@@ -1325,48 +1604,124 @@ score_calis_immunogenicity <- function(window_seq, mask = "1,2,C") {
   if (length(window_seq) == 0L) {
     return(numeric(0))
   }
+  lens <- nchar(window_seq)
+  if (any(lens < 9L, na.rm = TRUE)) {
+    seqprofile_abort(
+      "Calis MHC-I immunogenicity requires a window/peptide length of at least 9 residues.",
+      "seqprofile_bad_param"
+    )
+  }
+  # Pre-validate and cache weights per distinct peptide length
+  uniq_lens <- unique(lens[!is.na(lens)])
+  w9 <- SEQPROFILE_WEIGHTS_CALIS_9MER
+  weight_map <- lapply(uniq_lens, function(L) {
+    wt <- if (L == 9L) w9 else c(w9[1:5], rep(w9[5], L - 9L), w9[6:9])
+    m_idx <- parse_calis_mask(mask, L)
+    if (length(m_idx) > 0L) {
+      wt[m_idx] <- 0
+    }
+    wt
+  })
+  names(weight_map) <- as.character(uniq_lens)
+
   vapply(
     strsplit(toupper(window_seq), "", fixed = TRUE),
     function(aa) {
-      L <- length(aa)
-      if (L < 9L) {
-        seqprofile_abort(
-          "Calis MHC-I immunogenicity requires a window/peptide length of at least 9 residues.",
-          "seqprofile_bad_param"
-        )
-      }
       vals <- unname(SEQPROFILE_SCALE_CALIS[aa])
       if (anyNA(vals)) {
         return(NA_real_)
       }
-      w9 <- SEQPROFILE_WEIGHTS_CALIS_9MER
-      weights <- if (L == 9L) {
-        w9
-      } else {
-        c(w9[1:5], rep(w9[5], L - 9L), w9[6:9])
-      }
-      mask_idx <- parse_calis_mask(mask, L)
-      if (length(mask_idx) > 0L) {
-        weights[mask_idx] <- 0
-      }
-      sum(vals * weights)
+      sum(vals * weight_map[[as.character(length(aa))]])
     },
     numeric(1),
     USE.NAMES = FALSE
   )
 }
 
-# ── Classic Biophysical & IDR Scales / Helpers ───────────────────────────────
+#' Annotate Calis MHC-I immunogenicity regions with full peak L-mer peptide bounds.
+annotate_calis_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  n <- nchar(sequence)
+  w <- as.integer(params$window)
+  left <- (w - 1L) %/% 2L
+  right <- w - 1L - left
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      pk <- regions$peak_pos[i]
+      p_start <- max(1L, pk - left)
+      p_end <- min(n, pk + right)
+      top_pep <- substring(sequence, p_start, p_end)
+      span_s <- max(1L, regions$start[i] - left)
+      span_e <- min(n, regions$end[i] + right)
+      sprintf(
+        "Top %d-mer: %s (%d-%d) | Span %d-%d",
+        w, top_pep, p_start, p_end, span_s, span_e
+      )
+    },
+    character(1)
+  )
+}
+
+# ── Classic Biophysical, Secondary Structure & IDR Scales / Helpers ──────────
 
 # Karplus & Schulz (1985) Naturwissenschaften 72:212-213.
-# Source: AAindex KARP850102 (Flexibility parameter for one rigid neighbor;
-# GenomeNet https://www.genome.jp/dbget-bin/www_bget?aaindex:KARP850102).
-SEQPROFILE_SCALE_KS_FLEX <- c(
+# Full 3-table neighbor-conditioned flexibility scales from AAindex:
+#   KARP850101: 0 rigid neighbors
+#   KARP850102: 1 rigid neighbor
+#   KARP850103: 2 rigid neighbors
+# Rigid neighbors are the 10 residues with overall average Bnorm < 1.00:
+# A, C, F, H, I, L, M, V, W, Y.
+SEQPROFILE_KS_RIGID <- c("A", "C", "F", "H", "I", "L", "M", "V", "W", "Y")
+
+SEQPROFILE_SCALE_KS_0 <- c(
+  A = 1.041, R = 1.038, N = 1.117, D = 1.033, C = 0.960,
+  Q = 1.140, E = 1.094, G = 1.165, H = 0.950, I = 1.002,
+  L = 0.967, K = 1.093, M = 0.947, F = 0.930, P = 1.055,
+  S = 1.169, T = 1.073, W = 0.925, Y = 0.961, V = 0.982
+)
+
+SEQPROFILE_SCALE_KS_1 <- c(
   A = 0.946, R = 1.028, N = 1.006, D = 1.089, C = 0.878,
   Q = 1.025, E = 1.036, G = 1.042, H = 0.952, I = 0.892,
   L = 0.961, K = 1.082, M = 0.862, F = 0.912, P = 1.085,
   S = 1.048, T = 1.051, W = 0.917, Y = 0.930, V = 0.927
 )
+
+SEQPROFILE_SCALE_KS_2 <- c(
+  A = 0.892, R = 0.901, N = 0.930, D = 0.932, C = 0.925,
+  Q = 0.885, E = 0.933, G = 0.923, H = 0.894, I = 0.872,
+  L = 0.921, K = 1.057, M = 0.804, F = 0.914, P = 0.932,
+  S = 0.923, T = 0.934, W = 0.803, Y = 0.837, V = 0.913
+)
+
+# Backwards-compatible alias for KARP850102
+SEQPROFILE_SCALE_KS_FLEX <- SEQPROFILE_SCALE_KS_1
+
+#' Per-residue Karplus-Schulz Bnorm using 0-, 1-, or 2-rigid-neighbor tables.
+seqprofile_ks_residue_bnorm <- function(sequence) {
+  aa <- strsplit(toupper(as.character(sequence)[1]), "", fixed = TRUE)[[1]]
+  n <- length(aa)
+  if (n == 0L) {
+    return(numeric(0))
+  }
+  is_canon <- aa %in% SEQPROFILE_AA
+  is_rig <- aa %in% SEQPROFILE_KS_RIGID
+  left_rig <- c(FALSE, is_rig[-n])
+  right_rig <- c(is_rig[-1L], FALSE)
+  n_rig <- as.integer(left_rig) + as.integer(right_rig)
+
+  out <- rep(NA_real_, n)
+  idx0 <- is_canon & n_rig == 0L
+  idx1 <- is_canon & n_rig == 1L
+  idx2 <- is_canon & n_rig == 2L
+  out[idx0] <- unname(SEQPROFILE_SCALE_KS_0[aa[idx0]])
+  out[idx1] <- unname(SEQPROFILE_SCALE_KS_1[aa[idx1]])
+  out[idx2] <- unname(SEQPROFILE_SCALE_KS_2[aa[idx2]])
+  out
+}
 
 #' Triangular smoothing weights for Karplus-Schulz flexibility.
 #' For the default 7-residue window this gives c(0.25, 0.5, 0.75, 1, 0.75, 0.5, 0.25) / 4.
@@ -1377,8 +1732,149 @@ ks_triangular_weights <- function(w) {
   raw / sum(raw)
 }
 
-#' Karplus & Schulz (1985) backbone flexibility score per window.
-score_karplus_schulz <- function(window_seq) {
+#' Karplus & Schulz (1985) 3-table neighbor-conditioned backbone flexibility score.
+#'
+#' When `sequence` and `starts` are supplied (sliding-window run), rigid-neighbor
+#' counts at window edges use their true flanking residues in `sequence`.
+score_karplus_schulz <- function(window_seq, sequence = NULL, starts = NULL) {
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  if (!is.null(sequence) && !is.null(starts)) {
+    bnorm <- seqprofile_ks_residue_bnorm(sequence)
+    lens <- nchar(window_seq)
+    return(vapply(
+      seq_along(window_seq),
+      function(k) {
+        w <- lens[k]
+        if (is.na(w) || w == 0L) {
+          return(NA_real_)
+        }
+        vals <- bnorm[starts[k]:(starts[k] + w - 1L)]
+        if (anyNA(vals)) NA_real_ else sum(vals * ks_triangular_weights(w))
+      },
+      numeric(1),
+      USE.NAMES = FALSE
+    ))
+  }
+  vapply(
+    toupper(window_seq),
+    function(s) {
+      w <- nchar(s)
+      if (is.na(w) || w == 0L) {
+        return(NA_real_)
+      }
+      vals <- seqprofile_ks_residue_bnorm(s)
+      if (anyNA(vals)) NA_real_ else sum(vals * ks_triangular_weights(w))
+    },
+    numeric(1),
+    USE.NAMES = FALSE
+  )
+}
+
+#' Per-residue Henderson-Hasselbalch charge along an intact polypeptide chain.
+#'
+#' Side-chain ionizable groups are evaluated at every residue; when
+#' `include_termini = TRUE`, the alpha-amino group is placed only at residue 1
+#' and the alpha-carboxyl group only at residue `nchar(sequence)`, avoiding
+#' artificial free-peptide termini on internal sliding windows.
+seqprofile_residue_charges <- function(
+  sequence,
+  pH = 7.4,
+  pKscale = "Lehninger",
+  include_termini = TRUE
+) {
+  pk <- SEQPROFILE_PK_SCALES[[pKscale]]
+  if (is.null(pk)) {
+    seqprofile_abort(
+      sprintf(
+        "Unknown pKa scale '%s'. Choose one of: %s.",
+        pKscale,
+        paste(names(SEQPROFILE_PK_SCALES), collapse = ", ")
+      ),
+      "seqprofile_bad_param"
+    )
+  }
+  aa <- strsplit(toupper(as.character(sequence)[1]), "", fixed = TRUE)[[1]]
+  n <- length(aa)
+  if (n == 0L) {
+    return(numeric(0))
+  }
+  sc_map <- stats::setNames(numeric(length(SEQPROFILE_AA)), SEQPROFILE_AA)
+  for (nm in names(pk$base)) {
+    sc_map[[nm]] <- 1 / (1 + 10^(pH - pk$base[[nm]]))
+  }
+  for (nm in names(pk$acid)) {
+    sc_map[[nm]] <- -1 / (1 + 10^(pk$acid[[nm]] - pH))
+  }
+  q <- unname(sc_map[aa])
+  if (isTRUE(include_termini)) {
+    if (!is.na(q[1L])) {
+      q[1L] <- q[1L] + 1 / (1 + 10^(pH - pk$nterm))
+    }
+    if (!is.na(q[n])) {
+      q[n] <- q[n] - 1 / (1 + 10^(pk$cterm - pH))
+    }
+  }
+  q
+}
+
+#' Polypeptide sliding-window charge density (net charge per residue).
+#'
+#' Internal windows of `sequence` carry side-chain charges only, while the first
+#' and last windows of `sequence` include the protein's true alpha-NH3+ and
+#' alpha-COO- termini (unless `free_peptides = TRUE`, which treats every window
+#' as an isolated cleaved oligopeptide).
+score_charge_density <- function(
+  window_seq,
+  pH = 7.4,
+  pKscale = "Lehninger",
+  sequence = NULL,
+  starts = NULL,
+  free_peptides = FALSE
+) {
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  if (!isTRUE(free_peptides) && !is.null(sequence) && !is.null(starts)) {
+    res_q <- seqprofile_residue_charges(
+      sequence,
+      pH = pH,
+      pKscale = pKscale,
+      include_termini = TRUE
+    )
+    cs <- c(0, cumsum(ifelse(is.na(res_q), 0, res_q)))
+    na_cs <- c(0L, cumsum(as.integer(is.na(res_q))))
+    lens <- nchar(window_seq)
+    ends <- starts + lens - 1L
+    has_na <- (na_cs[ends + 1L] - na_cs[starts]) > 0L
+    out <- (cs[ends + 1L] - cs[starts]) / lens
+    out[has_na | lens == 0L] <- NA_real_
+    return(out)
+  }
+  vapply(
+    toupper(window_seq),
+    function(s) {
+      if (is.na(s) || !nzchar(s)) {
+        return(NA_real_)
+      }
+      q <- seqprofile_residue_charges(
+        s,
+        pH = pH,
+        pKscale = pKscale,
+        include_termini = isTRUE(free_peptides)
+      )
+      if (anyNA(q)) NA_real_ else mean(q)
+    },
+    numeric(1),
+    USE.NAMES = FALSE
+  )
+}
+
+#' Das & Pappu (2013) PNAS 110:13392-13397 charge patterning profiles:
+#' FCR (f+ + f-), NCPR (f+ - f-), or charge asymmetry ((f+ - f-)^2 / (f+ + f-)).
+score_charge_pattern <- function(window_seq, charge_metric = "fcr") {
+  charge_metric <- match.arg(charge_metric, c("fcr", "ncpr", "asymmetry"))
   if (length(window_seq) == 0L) {
     return(numeric(0))
   }
@@ -1386,17 +1882,58 @@ score_karplus_schulz <- function(window_seq) {
     strsplit(toupper(window_seq), "", fixed = TRUE),
     function(aa) {
       w <- length(aa)
-      if (w == 0L) {
+      if (w == 0L || any(!aa %in% SEQPROFILE_AA)) {
         return(NA_real_)
       }
-      vals <- unname(SEQPROFILE_SCALE_KS_FLEX[aa])
-      if (anyNA(vals)) {
-        return(NA_real_)
+      f_pos <- sum(aa %in% c("K", "R")) / w
+      f_neg <- sum(aa %in% c("D", "E")) / w
+      fcr <- f_pos + f_neg
+      ncpr <- f_pos - f_neg
+      if (charge_metric == "fcr") {
+        fcr
+      } else if (charge_metric == "ncpr") {
+        ncpr
+      } else {
+        if (fcr == 0) 0 else (ncpr^2) / fcr
       }
-      sum(vals * ks_triangular_weights(w))
     },
     numeric(1),
     USE.NAMES = FALSE
+  )
+}
+
+#' Annotate Das-Pappu charge-patterning regions with Diagram-of-States class.
+annotate_charge_pattern_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  n <- nchar(sequence)
+  half_w <- (params$window - 1L) %/% 2L
+  right_w <- params$window - 1L - half_w
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      s <- max(1L, regions$start[i] - half_w)
+      e <- min(n, regions$end[i] + right_w)
+      aa <- strsplit(substring(sequence, s, e), "", fixed = TRUE)[[1]]
+      f_pos <- mean(aa %in% c("K", "R"))
+      f_neg <- mean(aa %in% c("D", "E"))
+      fcr <- f_pos + f_neg
+      ncpr <- f_pos - f_neg
+      state <- if (fcr < 0.25) {
+        "R1: Weak polyampholyte / globule"
+      } else if (fcr <= 0.35 && abs(ncpr) <= 0.35) {
+        "R2: Janus boundary / context-dependent"
+      } else if (abs(ncpr) <= 0.35) {
+        "R3: Strong polyampholyte (coil / hairpin)"
+      } else if (ncpr > 0.35) {
+        "R5: Basic polyelectrolyte (swollen coil)"
+      } else {
+        "R4: Acidic polyelectrolyte (swollen coil)"
+      }
+      sprintf("%s (FCR=%.2f, NCPR=%+.2f)", state, fcr, ncpr)
+    },
+    character(1)
   )
 }
 
@@ -1415,20 +1952,31 @@ toppred_trapezoid_weights <- function(w) {
   raw / sum(raw)
 }
 
-#' von Heijne (1992) TopPred transmembrane hydrophobicity profile using the
-#' Engelman-Steitz-Goldman (GES) scale from Peptides and a trapezoidal window.
-score_von_heijne_tm <- function(window_seq) {
+#' von Heijne (1992) TopPred transmembrane hydrophobicity profile using a
+#' trapezoidal window over GES ("Engelman") or Wimley-White membrane scales.
+score_von_heijne_tm <- function(window_seq, tm_scale = "Engelman") {
+  valid_scales <- c("Engelman", "octanolScale_pH8", "interfaceScale_pH8")
+  if (!tm_scale %in% valid_scales) {
+    seqprofile_abort(
+      sprintf(
+        "Unknown transmembrane scale '%s'. Choose one of: %s.",
+        tm_scale,
+        paste(valid_scales, collapse = ", ")
+      ),
+      "seqprofile_bad_param"
+    )
+  }
   if (length(window_seq) == 0L) {
     return(numeric(0))
   }
-  # Ensure positive = hydrophobic (GES convention in TopPred)
-  ges_vals <- vapply(
+  # Ensure positive = hydrophobic / membrane-favorable (TopPred convention)
+  scale_vals <- vapply(
     SEQPROFILE_AA,
-    function(a) as.numeric(Peptides::hydrophobicity(a, scale = "Engelman")),
+    function(a) as.numeric(Peptides::hydrophobicity(a, scale = tm_scale)),
     numeric(1)
   )
-  if (ges_vals[["I"]] < 0) {
-    ges_vals <- -ges_vals
+  if (scale_vals[["I"]] < 0) {
+    scale_vals <- -scale_vals
   }
 
   vapply(
@@ -1438,7 +1986,7 @@ score_von_heijne_tm <- function(window_seq) {
       if (w == 0L) {
         return(NA_real_)
       }
-      vals <- unname(ges_vals[aa])
+      vals <- unname(scale_vals[aa])
       if (anyNA(vals)) {
         return(NA_real_)
       }
@@ -1449,14 +1997,88 @@ score_von_heijne_tm <- function(window_seq) {
   )
 }
 
+#' Split wide contiguous TopPred regions into distinct TM helices when greedy
+#' non-overlapping peaks separated by at least `params$window` residues exist.
+split_von_heijne_regions <- function(regions, profile, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(regions)
+  }
+  min_sep <- as.integer(params$window)
+  rows <- list()
+  for (i in seq_len(nrow(regions))) {
+    reg <- regions[i, , drop = FALSE]
+    idx <- which(
+      profile$position >= reg$start &
+        profile$position <= reg$end &
+        !is.na(profile$score)
+    )
+    if (length(idx) <= min_sep) {
+      rows[[length(rows) + 1L]] <- reg
+      next
+    }
+    pos_sub <- profile$position[idx]
+    sc_sub <- profile$score[idx]
+    avail <- rep(TRUE, length(idx))
+    peaks <- integer(0)
+    while (any(avail)) {
+      cand <- which(avail)
+      best <- cand[which.max(sc_sub[cand])]
+      if (sc_sub[best] < params$threshold) {
+        break
+      }
+      peaks <- c(peaks, best)
+      avail[abs(pos_sub - pos_sub[best]) < min_sep] <- FALSE
+    }
+    peaks <- sort(peaks)
+    if (length(peaks) <= 1L) {
+      rows[[length(rows) + 1L]] <- reg
+      next
+    }
+    # Split at the minimum-score saddle valley between adjacent peaks
+    cuts <- integer(length(peaks) - 1L)
+    for (m in seq_len(length(peaks) - 1L)) {
+      span <- peaks[m]:peaks[m + 1L]
+      cuts[m] <- span[which.min(sc_sub[span])]
+    }
+    seg_starts <- c(1L, cuts + 1L)
+    seg_ends <- c(cuts, length(idx))
+    for (m in seq_along(seg_starts)) {
+      sub_i <- idx[seg_starts[m]:seg_ends[m]]
+      if (length(sub_i) == 0L) {
+        next
+      }
+      pk <- sub_i[which.max(profile$score[sub_i])]
+      rows[[length(rows) + 1L]] <- data.frame(
+        region_id = 0L,
+        start = profile$position[sub_i[1L]],
+        end = profile$position[sub_i[length(sub_i)]],
+        length = length(sub_i),
+        sequence = paste(profile$residue[sub_i], collapse = ""),
+        peak_pos = profile$position[pk],
+        peak_score = profile$score[pk],
+        mean_score = mean(profile$score[sub_i]),
+        note = "",
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  out <- do.call(rbind, rows)
+  out$region_id <- seq_len(nrow(out))
+  rownames(out) <- NULL
+  out
+}
+
 #' Annotate von Heijne TopPred TM regions with certainty (putative >= 0.6,
-#' certain >= 1.0) and positive-inside topology bias (K+R in 15-aa flanks).
+#' certain >= 1.0) and positive-inside topology bias (K+R in 15-aa flanks),
+#' anchoring the TM core on each region's hydropathy peak so juxtamembrane
+#' positive-inside K/R clusters are not swallowed into the helix span.
 annotate_von_heijne_regions <- function(regions, sequence, params) {
   if (nrow(regions) == 0L) {
     return(character(0))
   }
   n <- nchar(sequence)
   half_w <- (params$window - 1L) %/% 2L
+  right_w <- params$window - 1L - half_w
   flank_len <- 15L
 
   count_kr <- function(s, e) {
@@ -1471,8 +2093,15 @@ annotate_von_heijne_regions <- function(regions, sequence, params) {
     seq_len(nrow(regions)),
     function(i) {
       cert <- if (regions$peak_score[i] >= 1.0) "Certain TM" else "Putative TM"
-      tm_start <- max(1L, regions$start[i] - half_w)
-      tm_end <- min(n, regions$end[i] + half_w)
+      center <- if (
+        "peak_pos" %in% names(regions) && !is.na(regions$peak_pos[i])
+      ) {
+        as.integer(regions$peak_pos[i])
+      } else {
+        as.integer(round((regions$start[i] + regions$end[i]) / 2))
+      }
+      tm_start <- max(1L, center - half_w)
+      tm_end <- min(n, center + right_w)
       kr_n <- count_kr(tm_start - flank_len, tm_start - 1L)
       kr_c <- count_kr(tm_end + 1L, tm_end + flank_len)
       orient <- if (kr_n > kr_c) {
@@ -1482,179 +2111,546 @@ annotate_von_heijne_regions <- function(regions, sequence, params) {
       } else {
         "Balanced flanks"
       }
-      sprintf("%s | %s (N-flank K+R=%d, C-flank K+R=%d)", cert, orient, kr_n, kr_c)
+      sprintf(
+        "%s | Helix %d-%d | %s (N-flank K+R=%d, C-flank K+R=%d)",
+        cert, tm_start, tm_end, orient, kr_n, kr_c
+      )
     },
     character(1)
   )
 }
 
-#' Jameson & Wolf (1988) composite Antigenic Index per window.
+#' Jameson & Wolf (1988) 5-component Antigenic Index per window.
 #'
-#' Combines discretized Hopp-Woods hydrophilicity (weight 0.30), Emini surface
-#' accessibility (0.15), Karplus-Schulz flexibility (0.15), and Chou-Fasman
-#' beta-turn propensity (0.40, carrying the combined secondary-structure turn
-#' weight because Garnier-Robson's 1,360-parameter matrix is not in Peptides).
-score_jameson_wolf <- function(window_seq) {
+#' Combines discretized Hopp-Woods hydrophilicity (0.30), centred 6-residue
+#' Emini surface probability (0.15), 3-table Karplus-Schulz flexibility (0.15),
+#' Chou-Fasman positional/competitive beta-turn propensity (0.20), and
+#' Deleage-Roux 4-state turn/coil classification (0.20), with optional
+#' Jameson-Wolf +/-4-residue peak-broadening smoothing around peaks > 1.0.
+score_jameson_wolf <- function(
+  window_seq,
+  broaden = FALSE,
+  sequence = NULL,
+  starts = NULL
+) {
   if (length(window_seq) == 0L) {
     return(numeric(0))
   }
   h_raw <- as.numeric(Peptides::hydrophobicity(window_seq, scale = "HoppWoods"))
-  # Emini uses a 6-residue hexapeptide; evaluate inner 6 aa when window >= 6
-  w_len <- nchar(window_seq[1])
-  emini_sub <- if (w_len > 6L) {
-    offset <- (w_len - 6L) %/% 2L
-    substring(window_seq, 1L + offset, 6L + offset)
+  w_lens <- nchar(window_seq)
+
+  # Centred 6-residue hexapeptide for Emini surface accessibility
+  emini_sub <- if (!is.null(sequence) && !is.null(starts)) {
+    n_seq <- nchar(sequence)
+    centres <- starts + (w_lens - 1L) %/% 2L
+    e_starts <- pmax(1L, pmin(centres - 2L, n_seq - 5L))
+    substring(sequence, e_starts, pmin(n_seq, e_starts + 5L))
   } else {
-    window_seq
+    ifelse(
+      w_lens > 6L,
+      substring(window_seq, 1L + (w_lens - 6L) %/% 2L, 6L + (w_lens - 6L) %/% 2L),
+      window_seq
+    )
   }
   s_raw <- score_emini_surface(emini_sub)
-  f_raw <- score_karplus_schulz(window_seq)
-  t_raw <- score_chou_fasman_turn(window_seq)
+  f_raw <- score_karplus_schulz(window_seq, sequence = sequence, starts = starts)
 
-  # Table I discretization (Jameson & Wolf 1988, CABIOS 4:181-186)
+  # Chou-Fasman beta-turn term (0.20): requires P_turn > max(P_alpha, P_beta)
+  pt_cf <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_CHOU_FASMAN_TURN)
+  pa_cf <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_CHOU_FASMAN_ALPHA)
+  pb_cf <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_CHOU_FASMAN_BETA)
+  bend_cf <- ifelse(
+    w_lens >= 4L,
+    score_chou_fasman_turn(window_seq, turn_mode = "positional"),
+    0
+  )
+  cf_turn_dom <- !is.na(pt_cf) & pt_cf > pa_cf & pt_cf > pb_cf
+  cf_disc <- ifelse(
+    is.na(pt_cf),
+    NA_real_,
+    ifelse(
+      cf_turn_dom & (bend_cf >= 1.5 | (bend_cf >= 0.75 & pt_cf >= 1.2) | pt_cf >= 1.25),
+      2,
+      ifelse(cf_turn_dom & (bend_cf >= 0.75 | pt_cf >= 1.0), 1, 0)
+    )
+  )
+
+  # Deleage-Roux 4-state secondary-structure term (0.20): turn = +2, coil = +1, helix/sheet = 0
+  dr_h <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_DR_HELIX)
+  dr_e <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_DR_SHEET)
+  dr_t <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_DR_TURN)
+  dr_c <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_DR_COIL)
+  dr_disc <- ifelse(
+    is.na(dr_t),
+    NA_real_,
+    ifelse(
+      dr_t > 1.0 & dr_t >= pmax(dr_h, dr_e, dr_c),
+      2,
+      ifelse(dr_c > pmax(dr_h, dr_e), 1, 0)
+    )
+  )
+
   h_disc <- ifelse(
     h_raw > 0.5, 2,
     ifelse(h_raw > 0.0, 1, ifelse(h_raw > -0.4, -1, -2))
   )
   s_disc <- ifelse(s_raw >= 1.0, 1, 0)
   f_disc <- ifelse(f_raw >= 1.0, 1, 0)
-  t_disc <- ifelse(t_raw >= 1.2, 2, ifelse(t_raw >= 1.0, 1, 0))
 
-  0.30 * h_disc + 0.15 * s_disc + 0.15 * f_disc + 0.40 * t_disc
+  ai <- 0.30 * h_disc + 0.15 * s_disc + 0.15 * f_disc + 0.20 * cf_disc + 0.20 * dr_disc
+
+  if (isTRUE(broaden) && length(ai) >= 3L) {
+    smoothed <- ai
+    n_ai <- length(ai)
+    for (p in seq_len(n_ai)) {
+      if (is.na(ai[p]) || ai[p] <= 1.0) {
+        next
+      }
+      # Local peak check within immediate neighbors and no dominant helix/sheet
+      left_ok <- p == 1L || is.na(ai[p - 1L]) || ai[p] >= ai[p - 1L]
+      right_ok <- p == n_ai || is.na(ai[p + 1L]) || ai[p] >= ai[p + 1L]
+      non_helix <- isTRUE(cf_disc[p] > 0 || dr_disc[p] > 0)
+      if (left_ok && right_ok && non_helix) {
+        for (off in c(-4L:-1L, 1L:4L)) {
+          q <- p + off
+          if (
+            q >= 1L &&
+              q <= n_ai &&
+              !is.na(ai[q]) &&
+              (is.null(starts) || abs(starts[q] - starts[p]) == abs(off))
+          ) {
+            cand <- ai[q] + 0.2 * (5 - abs(off)) * ai[p]
+            smoothed[q] <- min(1.7, max(smoothed[q], cand))
+          }
+        }
+      }
+    }
+    ai <- smoothed
+  }
+  ai
 }
 
 #' FoldIndex (Prilusky et al., 2005; Uversky et al., 2000) sliding-window IDR proxy.
 #'
 #' I_F = 2.785 * <H_scaled> - |<R>| - 1.151
 #' where <H_scaled> is mean Kyte-Doolittle hydropathy rescaled to [0, 1]
-#' via (KD + 4.5) / 9, and |<R>| is absolute mean net charge per residue.
-#' Negative scores predict intrinsically disordered (unfolded) regions.
-score_foldindex <- function(window_seq, pH = 7.4) {
+#' via (KD + 4.5) / 9, and |<R>| is absolute mean polypeptide net charge per
+#' residue (without artificial internal free termini).
+score_foldindex <- function(
+  window_seq,
+  pH = 7.4,
+  pKscale = "Lehninger",
+  sequence = NULL,
+  starts = NULL
+) {
   if (length(window_seq) == 0L) {
     return(numeric(0))
   }
-  kd <- as.numeric(Peptides::hydrophobicity(window_seq, scale = "KyteDoolittle"))
+  kd <- seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_KD)
   h_scaled <- (kd + 4.5) / 9.0
-  abs_charge <- abs(
-    as.numeric(Peptides::charge(window_seq, pH = pH, pKscale = "Lehninger")) /
-      nchar(window_seq)
-  )
+  abs_charge <- abs(score_charge_density(
+    window_seq,
+    pH = pH,
+    pKscale = pKscale,
+    sequence = sequence,
+    starts = starts,
+    free_peptides = FALSE
+  ))
   2.785 * h_scaled - abs_charge - 1.151
+}
+
+#' Deleage & Roux (1987) secondary-structure conformational propensity per window.
+score_deleage_roux <- function(window_seq, ss_state = "helix") {
+  ss_state <- match.arg(ss_state, c("helix", "sheet", "turn", "coil"))
+  scale <- switch(
+    ss_state,
+    helix = SEQPROFILE_SCALE_DR_HELIX,
+    sheet = SEQPROFILE_SCALE_DR_SHEET,
+    turn = SEQPROFILE_SCALE_DR_TURN,
+    coil = SEQPROFILE_SCALE_DR_COIL
+  )
+  seqprofile_scale_mean(window_seq, scale)
+}
+
+#' Annotate Deleage-Roux secondary-structure regions with 4-state comparison.
+annotate_deleage_roux_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  st <- if (is.null(params$ss_state)) "helix" else params$ss_state
+  labels <- c(
+    helix = "alpha-helix",
+    sheet = "beta-sheet",
+    turn = "beta-turn",
+    coil = "random coil"
+  )
+  n <- nchar(sequence)
+  half_w <- (params$window - 1L) %/% 2L
+  right_w <- params$window - 1L - half_w
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      s <- max(1L, regions$start[i] - half_w)
+      e <- min(n, regions$end[i] + right_w)
+      subseq <- substring(sequence, s, e)
+      means <- c(
+        helix = seqprofile_scale_mean(subseq, SEQPROFILE_SCALE_DR_HELIX),
+        sheet = seqprofile_scale_mean(subseq, SEQPROFILE_SCALE_DR_SHEET),
+        turn = seqprofile_scale_mean(subseq, SEQPROFILE_SCALE_DR_TURN),
+        coil = seqprofile_scale_mean(subseq, SEQPROFILE_SCALE_DR_COIL)
+      )
+      best <- names(which.max(means))[1L]
+      if (identical(best, st)) {
+        sprintf("Dominant %s (mean %.2f)", labels[[st]], means[[st]])
+      } else {
+        sprintf(
+          "Elevated %s (%.2f), competing %s (%.2f)",
+          labels[[st]], means[[st]], labels[[best]], means[[best]]
+        )
+      }
+    },
+    character(1)
+  )
+}
+
+#' Lupas, Van Dyke & Stock (1991) COILS / EMBOSS pepcoil coiled-coil probability.
+#'
+#' Evaluates the geometric-mean heptad propensity across all 7 register frames
+#' using the MTK matrix (`Epepcoil.dat`) and converts the maximal frame score S
+#' to coiled-coil probability via `G_cc(S) / (30 * G_g(S) + G_cc(S))` with
+#' `G_cc ~ N(1.63, 0.24^2)` and `G_g ~ N(0.77, 0.20^2)`.
+score_coiled_coil_lupas <- function(window_seq) {
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  mat <- SEQPROFILE_MATRIX_LUPAS_MTK
+  vapply(
+    strsplit(toupper(window_seq), "", fixed = TRUE),
+    function(aa) {
+      w <- length(aa)
+      if (w == 0L) {
+        return(NA_real_)
+      }
+      r_idx <- match(aa, rownames(mat))
+      if (anyNA(r_idx)) {
+        return(NA_real_)
+      }
+      best <- 0
+      pos_idx <- seq_len(w) - 1L
+      for (fr in 0:6) {
+        cols <- ((pos_idx + fr) %% 7L) + 1L
+        vals <- mat[cbind(r_idx, cols)]
+        gmean <- if (any(vals <= 0)) 0 else exp(mean(log(vals)))
+        if (gmean > best) {
+          best <- gmean
+        }
+      }
+      log_gcc <- stats::dnorm(best, mean = 1.63, sd = 0.24, log = TRUE)
+      log_gg <- stats::dnorm(best, mean = 0.77, sd = 0.20, log = TRUE)
+      stats::plogis(log_gcc - log_gg - log(30))
+    },
+    numeric(1),
+    USE.NAMES = FALSE
+  )
+}
+
+#' Annotate Lupas coiled-coil regions with dominant heptad register at the peak.
+annotate_coiled_coil_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  mat <- SEQPROFILE_MATRIX_LUPAS_MTK
+  reg_names <- colnames(mat)
+  n <- nchar(sequence)
+  w <- as.integer(params$window)
+  left <- (w - 1L) %/% 2L
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      pk <- regions$peak_pos[i]
+      s <- max(1L, min(pk - left, n - w + 1L))
+      aa <- strsplit(substring(sequence, s, s + w - 1L), "", fixed = TRUE)[[1]]
+      r_idx <- match(aa, rownames(mat))
+      best_g <- -1
+      best_fr <- 0L
+      pos_idx <- seq_along(aa) - 1L
+      for (fr in 0:6) {
+        cols <- ((pos_idx + fr) %% 7L) + 1L
+        vals <- mat[cbind(r_idx, cols)]
+        gm <- if (any(vals <= 0)) 0 else exp(mean(log(vals)))
+        if (gm > best_g) {
+          best_g <- gm
+          best_fr <- fr
+        }
+      }
+      pk_reg <- reg_names[((pk - s + best_fr) %% 7L) + 1L]
+      sprintf(
+        "Coiled-coil domain (span %d-%d; peak heptad score=%.2f, pos %d='%s')",
+        max(1L, regions$start[i] - left),
+        min(n, regions$end[i] + (w - 1L - left)),
+        best_g,
+        pk,
+        pk_reg
+      )
+    },
+    character(1)
+  )
+}
+
+#' von Heijne (1986) / EMBOSS sigcleave eukaryotic signal-peptidase PWM score.
+#'
+#' Evaluates the 15-position (-13..-1, +1..+2) log-odds weight matrix on each
+#' 15-residue window; cleavage occurs between residue 13 (-1) and residue 14 (+1).
+score_signal_von_heijne <- function(window_seq) {
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  pwm <- SEQPROFILE_PWM_SIGNAL_VH
+  vapply(
+    strsplit(toupper(window_seq), "", fixed = TRUE),
+    function(aa) {
+      if (length(aa) != 15L) {
+        seqprofile_abort(
+          "von Heijne signal-peptide PWM requires an exact 15-residue (-13..+2) window.",
+          "seqprofile_bad_param"
+        )
+      }
+      r_idx <- match(aa, rownames(pwm))
+      if (anyNA(r_idx)) {
+        return(NA_real_)
+      }
+      sum(pwm[cbind(r_idx, 1:15)])
+    },
+    numeric(1),
+    USE.NAMES = FALSE
+  )
+}
+
+#' Annotate von Heijne signal-peptidase cleavage peaks with junction and N-term context.
+annotate_signal_von_heijne_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  n <- nchar(sequence)
+  max_sp <- if (is.null(params$max_sp_len) || is.na(params$max_sp_len)) {
+    70L
+  } else {
+    as.integer(params$max_sp_len)
+  }
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      pk <- regions$peak_pos[i] # residue -1
+      r_m3 <- if (pk >= 3L) substring(sequence, pk - 2L, pk - 2L) else "-"
+      r_m1 <- substring(sequence, pk, pk)
+      r_p1 <- if (pk < n) substring(sequence, pk + 1L, pk + 1L) else "-"
+      if (pk >= 13L && pk <= max_sp) {
+        sprintf(
+          "Predicted signal peptidase cleavage: %s%d|%s%d ((-3,-1)=%s,%s; signal peptide 1-%d)",
+          r_m1, pk, r_p1, pk + 1L, r_m3, r_m1, pk
+        )
+      } else {
+        sprintf(
+          "Internal cleavage-like motif at %s%d|%s%d (pos %d > %d aa N-terminal signal zone)",
+          r_m1, pk, r_p1, pk + 1L, pk, max_sp
+        )
+      }
+    },
+    character(1)
+  )
+}
+
+#' Campen et al. (2008) TOP-IDP compositional intrinsic disorder propensity.
+score_top_idp <- function(window_seq) {
+  seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_TOP_IDP)
+}
+
+#' Wootton & Federhen (1993) SEG local Shannon sequence complexity (in bits).
+score_shannon_complexity <- function(window_seq) {
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  vapply(
+    strsplit(toupper(window_seq), "", fixed = TRUE),
+    function(aa) {
+      w <- length(aa)
+      if (w == 0L || any(!aa %in% SEQPROFILE_AA)) {
+        return(NA_real_)
+      }
+      counts <- tabulate(match(aa, SEQPROFILE_AA), nbins = 20L)
+      p <- counts[counts > 0L] / w
+      -sum(p * log2(p))
+    },
+    numeric(1),
+    USE.NAMES = FALSE
+  )
+}
+
+#' Annotate low-complexity Shannon entropy regions with dominant residue composition.
+annotate_shannon_regions <- function(regions, sequence, params) {
+  if (nrow(regions) == 0L) {
+    return(character(0))
+  }
+  n <- nchar(sequence)
+  half_w <- (params$window - 1L) %/% 2L
+  right_w <- params$window - 1L - half_w
+  vapply(
+    seq_len(nrow(regions)),
+    function(i) {
+      s <- max(1L, regions$start[i] - half_w)
+      e <- min(n, regions$end[i] + right_w)
+      aa <- strsplit(substring(sequence, s, e), "", fixed = TRUE)[[1]]
+      tab <- sort(table(aa), decreasing = TRUE)
+      top_n <- min(2L, length(tab))
+      top_lbl <- paste(names(tab)[seq_len(top_n)], collapse = "/")
+      pct <- round(100 * sum(tab[seq_len(top_n)]) / length(aa))
+      sprintf("Low-complexity region (%s-rich, %d%%)", top_lbl, pct)
+    },
+    character(1)
+  )
+}
+
+#' Conchillo-Sole et al. (2007) AGGRESCAN a4v sliding-window aggregation propensity.
+score_aggrescan <- function(window_seq) {
+  seqprofile_scale_mean(window_seq, SEQPROFILE_SCALE_AGGRESCAN)
+}
+
+#' Reversed-phase C18 HPLC peptide retention propensity via Peptides scales.
+score_rplc_retention <- function(window_seq, rplc_scale = "Cowan3.4") {
+  valid_scales <- c("Cowan3.4", "Cowan7.5", "Wilson", "BullBreese")
+  if (!rplc_scale %in% valid_scales) {
+    seqprofile_abort(
+      sprintf(
+        "Unknown RP-LC scale '%s'. Choose one of: %s.",
+        rplc_scale,
+        paste(valid_scales, collapse = ", ")
+      ),
+      "seqprofile_bad_param"
+    )
+  }
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  vals <- as.numeric(Peptides::hydrophobicity(window_seq, scale = rplc_scale))
+  # BullBreese is surface-tension delta (negative for hydrophobic Ile/Leu); orient positive = stronger C18 retention
+  if (identical(rplc_scale, "BullBreese")) {
+    ile_ref <- as.numeric(Peptides::hydrophobicity("I", scale = "BullBreese"))
+    if (ile_ref < 0) {
+      vals <- -vals
+    }
+  }
+  vals
+}
+
+#' Boman (2003) protein-binding potential sliding-window profile (kcal/mol).
+score_boman_binding <- function(window_seq) {
+  if (length(window_seq) == 0L) {
+    return(numeric(0))
+  }
+  as.numeric(Peptides::boman(window_seq))
 }
 
 #' Registry of sequence-profiling algorithms.
 #'
 #' One entry per algorithm. `defaults` lists exactly the parameters the
 #' algorithm takes (the module renders a control for each); `score_fn` receives
-#' the window subsequences (canonical residues only) and the resolved
-#' parameters and returns one score per window.
+#' the window subsequences (canonical residues only), resolved parameters `p`,
+#' and sequence context `ctx = list(sequence, starts)` and returns one score per
+#' window.
 seqprofile_registry <- function() {
   list(
-    flexibility_ks = list(
-      id = "flexibility_ks",
-      name = "Backbone Flexibility (Karplus-Schulz)",
-      category = "Structural / Membrane",
-      y_label = "Flexibility index (Bnorm)",
-      defaults = list(window = 7L, threshold = 1.0),
-      min_window = 3L,
-      direction = "above",
-      baseline = 1.0,
-      needs_peptides = FALSE,
-      region_note = "Flexible loop / segment",
-      score_fn = function(window_seq, p) {
-        score_karplus_schulz(window_seq)
-      },
-      interpretation = list(
-        summary = "Triangularly weighted sliding-window backbone flexibility derived from normalized crystallographic alpha-carbon B-factors (AAindex KARP850102).",
-        reading = "Values above 1.0 indicate mobile, solvent-exposed loops or linkers; values below 1.0 mark rigid secondary-structure cores.",
-        thresholds = "The default 7-residue window uses Karplus-Schulz triangular weights (0.25, 0.50, 0.75, 1.00, 0.75, 0.50, 0.25) with a 1.0 baseline.",
-        caveats = "Uses the single-table KARP850102 (one-rigid-neighbor) scale rather than full 3-table neighbor switching. High flexibility often overlaps with surface loops and linear B-cell epitopes.",
-        reference = "Karplus PA, Schulz GE (1985) Naturwissenschaften 72:212-213; AAindex KARP850102."
-      )
-    ),
-    tm_von_heijne = list(
-      id = "tm_von_heijne",
-      name = "Transmembrane Helices (von Heijne TopPred)",
-      category = "Structural / Membrane",
-      y_label = "Trapezoidal GES hydropathy (kcal/mol)",
-      defaults = list(window = 21L, threshold = 0.6),
-      min_window = 11L,
-      direction = "above",
-      baseline = 1.0,
-      region_note = "Predicted TM helix",
-      region_note_fn = annotate_von_heijne_regions,
-      score_fn = function(window_seq, p) {
-        score_von_heijne_tm(window_seq)
-      },
-      interpretation = list(
-        summary = "TopPred sliding trapezoidal window (11-residue core + 5-residue flanking wedges = 21 aa) over the Engelman-Steitz-Goldman (GES) hydrophobicity scale, paired with positive-inside flanking K+R charge bias.",
-        reading = "High positive peaks indicate nonpolar transbilayer alpha-helices. The regions table classifies each hit as Certain (>= 1.0) or Putative (>= 0.6) and reports N- vs C-flank K+R counts (positive-inside rule: the more positively charged loop tends to face the cytoplasm).",
-        thresholds = "TopPred defines 0.6 as the lower (putative TM) cutoff (dashed red line) and 1.0 as the upper (certain TM) cutoff (solid grey line) over a 21-residue trapezoidal window.",
-        caveats = "N-terminal hydrophobic signal peptides frequently exceed the 1.0 cutoff and can mimic a first transmembrane helix. Orientation calls are heuristic for single helices.",
-        reference = "von Heijne G (1992) J Mol Biol 225:487-494; Engelman DM, Steitz TA, Goldman A (1986) Annu Rev Biophys Biophys Chem 15:321-353. GES scale via Peptides::hydrophobicity(scale = \"Engelman\")."
-      )
-    ),
-    antigenicity_jw = list(
-      id = "antigenicity_jw",
-      name = "Antigenic Index (Jameson-Wolf)",
-      category = "Immunogenicity / Epitopes",
-      y_label = "Antigenic Index (AI)",
-      defaults = list(window = 7L, threshold = 0.0),
-      min_window = 6L,
-      direction = "above",
-      baseline = 0.0,
-      region_note = "Predicted antigenic peak",
-      score_fn = function(window_seq, p) {
-        score_jameson_wolf(window_seq)
-      },
-      interpretation = list(
-        summary = "Composite linear epitope index combining discretized Hopp-Woods hydrophilicity (0.30), Emini surface probability (0.15), Karplus-Schulz flexibility (0.15), and Chou-Fasman beta-turn propensity (0.40).",
-        reading = "Positive peaks highlight hydrophilic, flexible, surface-exposed turns likely to act as linear B-cell antigenic determinants; negative regions correspond to buried or hydrophobic cores.",
-        thresholds = "Default window is 7 residues (evaluating Emini over the inner 6 residues) with a 0.0 baseline. Raising the threshold to 0.5-1.0 isolates only the strongest composite peaks.",
-        caveats = "The original 1988 algorithm splits the 0.40 secondary-structure turn weight evenly between Chou-Fasman (0.20) and Garnier-Robson (0.20); here all 0.40 is assigned to Chou-Fasman beta-turn propensity, and peak-broadening smoothing is omitted so raw scores stay transparent.",
-        reference = "Jameson BA, Wolf H (1988) Comput Appl Biosci 4(1):181-186; Wolf H et al. (1988) Comput Appl Biosci 4(1):187-191."
-      )
-    ),
-    idr_foldindex = list(
-      id = "idr_foldindex",
-      name = "Intrinsically Disordered Regions (FoldIndex / Uversky CH)",
-      category = "Structural / Membrane",
-      y_label = "FoldIndex (IF; < 0 = disordered)",
-      defaults = list(window = 51L, pH = 7.4, threshold = 0.0),
-      min_window = 11L,
-      direction = "below",
-      baseline = 0.0,
-      region_note = "Predicted intrinsically disordered region (IDR)",
-      score_fn = function(window_seq, p) {
-        score_foldindex(window_seq, pH = p$pH)
-      },
-      interpretation = list(
-        summary = "Sliding-window FoldIndex (IF = 2.785 * <H_scaled> - |<R>| - 1.151) derived from the Uversky charge-hydropathy boundary, combining rescaled Kyte-Doolittle hydropathy and absolute Lehninger net charge per residue.",
-        reading = "Negative values (< 0, shaded) predict intrinsically disordered / unfolded regions characterized by low mean hydrophobicity and high net charge; positive values (> 0) predict ordered, folded domains.",
-        thresholds = "Prilusky et al. (2005) recommend a 51-residue window and a 0.0 fold-boundary cutoff. For short peptides (< 51 aa), reduce the window size (e.g. 15-21 aa).",
-        caveats = "FoldIndex is a fast biophysical proxy based on net charge and hydropathy; neutral polar IDRs (e.g. Q/N-rich prion-like domains) with low net charge can score near or above 0.",
-        reference = "Prilusky J et al. (2005) Bioinformatics 21(16):3435-3438; Uversky VN, Gillespie JR, Fink AL (2000) Proteins 41(3):415-427. Computed with Peptides::hydrophobicity() and Peptides::charge()."
-      )
-    ),
+    # ── Physicochemical ──────────────────────────────────────────────────────
     charge_lehninger = list(
       id = "charge_lehninger",
-      name = "Charge Density (Lehninger)",
+      name = "Charge Density (Henderson-Hasselbalch)",
       category = "Physicochemical",
       y_label = "Net charge per residue",
-      defaults = list(window = 9L, pH = 7.4, threshold = 0),
+      defaults = list(
+        window = 9L,
+        pH = 7.4,
+        pKscale = "Lehninger",
+        threshold = 0
+      ),
       direction = "above",
+      inclusive = FALSE,
       baseline = 0,
+      needs_peptides = FALSE,
       region_note = "Net positive segment",
-      score_fn = function(window_seq, p) {
-        Peptides::charge(window_seq, pH = p$pH, pKscale = "Lehninger") /
-          nchar(window_seq)
+      validate_fn = function(p) {
+        if (!p$pKscale %in% names(SEQPROFILE_PK_SCALES)) {
+          seqprofile_abort(
+            sprintf(
+              "Unknown pKa scale '%s'. Choose one of: %s.",
+              p$pKscale,
+              paste(names(SEQPROFILE_PK_SCALES), collapse = ", ")
+            ),
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_charge_density(
+          window_seq,
+          pH = p$pH,
+          pKscale = p$pKscale,
+          sequence = ctx$sequence,
+          starts = ctx$starts,
+          free_peptides = FALSE
+        )
       },
       interpretation = list(
-        summary = "Net charge of each window at the chosen pH, from the Henderson-Hasselbalch equation with the Lehninger pKa set, divided by the window length.",
-        reading = "Positive values mark basic (Lys/Arg/His-rich) stretches, negative values acidic (Asp/Glu-rich) stretches; values near 0 are neutral or charge-balanced.",
-        thresholds = "The default window of 9 residues gives a local view; the 0 line separates net positive from net negative segments. Shaded regions are net positive at the chosen pH.",
-        caveats = "Each window is scored as a free peptide, so one N-terminal amine and one C-terminal carboxyl are included in every window. pKa values are for free amino acids and ignore the local environment in a folded protein.",
-        reference = "Moore DS (1985) Biochem Educ 13:10-11; pKa set from Nelson DL, Cox MM, Lehninger Principles of Biochemistry, 4th ed. (2004). Computed with Peptides::charge()."
+        summary = "Polypeptide sliding-window net charge per residue at the chosen pH and pKa scale (Lehninger, Bjellqvist, EMBOSS, or Sillero), placing free alpha-NH3+ and alpha-COO- groups only at the true N- and C-termini of the sequence.",
+        reading = "Positive values (> 0) mark basic (Lys/Arg/His-rich) stretches, negative values (< 0) acidic (Asp/Glu-rich) stretches, and 0 marks strictly uncharged or charge-balanced segments.",
+        thresholds = "Default window is 9 residues at pH 7.4 with a strict > 0 threshold so uncharged neutral cores (0.0) are not misclassified as net positive.",
+        caveats = "Internal windows are evaluated as peptide-bonded backbone segments without artificial cleaved termini. Ionization uses intrinsic pKa constants and ignores tertiary electrostatic shifts.",
+        reference = "Moore DS (1985) Biochem Educ 13:10-11; Nelson DL, Cox MM, Lehninger Principles of Biochemistry; Bjellqvist B et al. (1993) Electrophoresis 14:1023-1031."
+      )
+    ),
+    charge_pattern_ncpr = list(
+      id = "charge_pattern_ncpr",
+      name = "Charge Patterning & FCR (Das-Pappu)",
+      category = "Physicochemical",
+      y_label = "Fraction of charged residues (FCR)",
+      y_label_fn = function(p) {
+        switch(
+          p$charge_metric,
+          ncpr = "Net charge per residue (NCPR = f+ - f-)",
+          asymmetry = "Charge asymmetry ((f+ - f-)^2 / FCR)",
+          "Fraction of charged residues (FCR = f+ + f-)"
+        )
+      },
+      defaults = list(
+        window = 15L,
+        charge_metric = "fcr",
+        threshold = 0.30
+      ),
+      min_window = 5L,
+      direction = "above",
+      inclusive_fn = function(p) !identical(p$charge_metric, "ncpr") || !identical(p$threshold, 0),
+      baseline = 0.25,
+      baseline_fn = function(p) {
+        switch(p$charge_metric, ncpr = 0.0, asymmetry = 0.10, 0.25)
+      },
+      needs_peptides = FALSE,
+      region_note = "Charged polyampholyte / polyelectrolyte segment",
+      region_note_fn = annotate_charge_pattern_regions,
+      validate_fn = function(p) {
+        if (!p$charge_metric %in% c("fcr", "ncpr", "asymmetry")) {
+          seqprofile_abort(
+            "Unknown charge metric. Choose 'fcr', 'ncpr', or 'asymmetry'.",
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_charge_pattern(window_seq, charge_metric = p$charge_metric)
+      },
+      interpretation = list(
+        summary = "Sliding-window Das-Pappu conformational charge descriptors based on strong physiological electrolytes (f+ = K+R, f- = D+E): Fraction of Charged Residues (FCR), Net Charge Per Residue (NCPR), or Charge Asymmetry.",
+        reading = "High FCR (>= 0.30) marks polyampholyte or polyelectrolyte segments prone to extended coils, hairpins, or biomolecular condensate phase separation; each called region is annotated with its Das-Pappu Diagram-of-States class (R1-R5).",
+        thresholds = "Das & Pappu (2013) place the globule-to-janus/coil FCR transitions at 0.25 (baseline) and 0.30-0.35 (default threshold 0.30 over a 15-residue window). Switch metric to NCPR or Charge Asymmetry to inspect charge imbalance.",
+        caveats = "Counts integer K/R (+) and D/E (-) fractions at neutral pH; use Henderson-Hasselbalch Charge Density to model extreme pH titration or His/Cys protonation.",
+        reference = "Das RK, Pappu RV (2013) Proc Natl Acad Sci USA 110(33):13392-13397."
       )
     ),
     hydropathy_kd = list(
@@ -1666,7 +2662,7 @@ seqprofile_registry <- function() {
       direction = "above",
       baseline = 0,
       region_note = "Hydrophobic segment",
-      score_fn = function(window_seq, p) {
+      score_fn = function(window_seq, p, ctx = NULL) {
         Peptides::hydrophobicity(window_seq, scale = "KyteDoolittle")
       },
       interpretation = list(
@@ -1686,7 +2682,7 @@ seqprofile_registry <- function() {
       direction = "above",
       baseline = 0,
       region_note = "Hydrophilic segment",
-      score_fn = function(window_seq, p) {
+      score_fn = function(window_seq, p, ctx = NULL) {
         Peptides::hydrophobicity(window_seq, scale = "HoppWoods")
       },
       interpretation = list(
@@ -1695,68 +2691,6 @@ seqprofile_registry <- function() {
         thresholds = "Hopp and Woods used a 6-residue window and looked for the highest peaks as candidate antigenic determinants; the 0 line separates net hydrophilic from net hydrophobic windows.",
         caveats = "With an even window the score is reported at the residue just left of the window midpoint. Hydrophilicity alone is a weak predictor of epitopes.",
         reference = "Hopp TP, Woods KR (1981) Proc Natl Acad Sci USA 78:3824-3828. Computed with Peptides::hydrophobicity(scale = \"HoppWoods\")."
-      )
-    ),
-    hmoment_eisenberg = list(
-      id = "hmoment_eisenberg",
-      name = "Amphiphilicity (Eisenberg hydrophobic moment)",
-      category = "Structural / Membrane",
-      y_label = "Hydrophobic moment (uH)",
-      defaults = list(window = 11L, angle = 100, threshold = NA_real_),
-      direction = "above",
-      baseline = NA_real_,
-      region_note = "Amphiphilic segment",
-      score_fn = function(window_seq, p) {
-        Peptides::hmoment(window_seq, angle = p$angle, window = p$window)
-      },
-      interpretation = list(
-        summary = "Hydrophobic moment of each window: how strongly hydrophobic residues cluster on one face of a periodic structure with the chosen rotation angle per residue.",
-        reading = "Higher values = more amphiphilic (one hydrophobic and one polar face). Values are never negative. Low values mean hydrophobicity is spread evenly around the axis.",
-        thresholds = "The default window is 11 residues. An angle of 100 degrees assumes an alpha-helix, 160 degrees a beta-strand. No cutoff is preset; enter a threshold to shade regions above it.",
-        caveats = "The result is only meaningful if the segment really adopts the assumed periodicity; a high moment at 100 degrees does not show that the segment is helical.",
-        reference = "Eisenberg D, Weiss RM, Terwilliger TC (1984) Proc Natl Acad Sci USA 81:140-144. Computed with Peptides::hmoment()."
-      )
-    ),
-    antigenicity_kolaskar = list(
-      id = "antigenicity_kolaskar",
-      name = "Antigenicity (Kolaskar-Tongaonkar)",
-      category = "Immunogenicity / Epitopes",
-      y_label = "Antigenic propensity",
-      defaults = list(window = 7L, threshold = 1.0),
-      direction = "above",
-      baseline = 1.0,
-      needs_peptides = FALSE,
-      region_note = "Predicted antigenic determinant",
-      score_fn = function(window_seq, p) {
-        score_kolaskar_tongaonkar(window_seq)
-      },
-      interpretation = list(
-        summary = "Semi-empirical antigenic propensity averaged over each window, derived from amino acid frequencies in experimentally known linear B-cell epitopes versus protein surfaces.",
-        reading = "Values above 1.0 indicate residues enriched in antigenic determinants (notably Cys, Val, Leu, Tyr, Ile). Higher peaks mark stronger linear epitope candidates.",
-        thresholds = "The default 7-residue window and 1.0 parity line match the Kolaskar-Tongaonkar convention; IEDB also commonly uses the protein's own mean score (shown in the summary strip) as a sequence-specific cutoff.",
-        caveats = "Hydrophobic residues such as Val, Leu, and Cys carry high propensities, so buried hydrophobic cores can score high. Cross-check peaks with Emini surface accessibility or Parker hydrophilicity.",
-        reference = "Kolaskar AS, Tongaonkar PC (1990) FEBS Lett 276(1-2):172-174; scale values from IEDB B-Cell Analysis Resource."
-      )
-    ),
-    surface_emini = list(
-      id = "surface_emini",
-      name = "Surface Accessibility (Emini)",
-      category = "Structural / Membrane",
-      y_label = "Surface probability (Sn)",
-      defaults = list(window = 6L, threshold = 1.0),
-      direction = "above",
-      baseline = 1.0,
-      needs_peptides = FALSE,
-      region_note = "Surface-exposed segment",
-      score_fn = function(window_seq, p) {
-        score_emini_surface(window_seq)
-      },
-      interpretation = list(
-        summary = "Multiplicative surface probability Sn = prod(d_i) * (0.37)^(-w) of each window, estimating the likelihood that a stretch is exposed on the protein surface.",
-        reading = "Scores above 1.0 indicate an increased probability of surface exposure relative to an average hexapeptide. Because the formula is multiplicative, a single strongly buried residue sharply suppresses the window score.",
-        thresholds = "Emini et al. defined a 6-residue window with a threshold of 1.0. With an even window, the score is assigned to the residue just left of the midpoint (position 3 of residues 1-6).",
-        caveats = "Scores can span several orders of magnitude in highly charged loops. Surface exposure is necessary for antibody binding but does not guarantee immunogenicity on its own.",
-        reference = "Emini EA, Hughes JV, Perlow DS, Boger J (1985) J Virol 55(3):836-839; scale values from IEDB B-Cell Analysis Resource."
       )
     ),
     hydrophilicity_parker = list(
@@ -1769,7 +2703,7 @@ seqprofile_registry <- function() {
       baseline = 0,
       needs_peptides = FALSE,
       region_note = "Hydrophilic / surface loop",
-      score_fn = function(window_seq, p) {
+      score_fn = function(window_seq, p, ctx = NULL) {
         score_parker_hydrophilicity(window_seq)
       },
       interpretation = list(
@@ -1780,25 +2714,479 @@ seqprofile_registry <- function() {
         reference = "Parker JMR, Guo D, Hodges RS (1986) Biochemistry 25(19):5425-5432; scale values from IEDB B-Cell Analysis Resource."
       )
     ),
+    rplc_retention = list(
+      id = "rplc_retention",
+      name = "Reversed-Phase C18 Retention (LC-MS)",
+      category = "Physicochemical",
+      y_label = "RP-HPLC C18 retention propensity",
+      y_label_fn = function(p) {
+        sprintf("RP-LC C18 retention index (%s)", p$rplc_scale)
+      },
+      defaults = list(
+        window = 9L,
+        rplc_scale = "Cowan3.4",
+        threshold = 0.0
+      ),
+      min_window = 3L,
+      direction = "above",
+      baseline = 0.0,
+      region_note = "Strongly retained hydrophobic LC segment",
+      validate_fn = function(p) {
+        if (!p$rplc_scale %in% c("Cowan3.4", "Cowan7.5", "Wilson", "BullBreese")) {
+          seqprofile_abort(
+            "Unknown RP-LC scale. Choose 'Cowan3.4', 'Cowan7.5', 'Wilson', or 'BullBreese'.",
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_rplc_retention(window_seq, rplc_scale = p$rplc_scale)
+      },
+      interpretation = list(
+        summary = "Reversed-phase C18 liquid-chromatography retention propensity per window, defaulting to Cowan & Whittaker's acidic mobile-phase scale (pH 3.4, matching 0.1% formic acid / TFA LC-MS/MS gradients).",
+        reading = "High positive stretches retain strongly on C18 stationary phases (capturing strong aromatic Trp/Phe retention missed by Kyte-Doolittle); deeply negative stretches risk poor C18 trapping or void-volume wash-through.",
+        thresholds = "Default 9-residue window with 0.0 baseline on Cowan pH 3.4; switch to Cowan pH 7.5 (high-pH RP fractionation), Wilson C18, or Bull-Breese surface tension as needed.",
+        caveats = "Models local sequence composition retention propensity rather than peptide-length-corrected SSRCalc elution times.",
+        reference = "Cowan R, Whittaker RG (1990) Pept Res 3(2):75-80; Wilson KJ et al. (1981) Biochem J 199:31-41. Computed via Peptides::hydrophobicity()."
+      )
+    ),
+
+    # ── Structural / Membrane ────────────────────────────────────────────────
+    flexibility_ks = list(
+      id = "flexibility_ks",
+      name = "Backbone Flexibility (Karplus-Schulz)",
+      category = "Structural / Membrane",
+      y_label = "Flexibility index (Bnorm)",
+      defaults = list(window = 7L, threshold = 1.0),
+      min_window = 3L,
+      direction = "above",
+      baseline = 1.0,
+      needs_peptides = FALSE,
+      region_note = "Flexible loop / segment",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_karplus_schulz(
+          window_seq,
+          sequence = ctx$sequence,
+          starts = ctx$starts
+        )
+      },
+      interpretation = list(
+        summary = "Full 3-table neighbor-conditioned Karplus & Schulz backbone flexibility derived from normalized crystallographic alpha-carbon B-factors (AAindex KARP850101, KARP850102, KARP850103).",
+        reading = "Each residue is scored from the 0-, 1-, or 2-rigid-neighbor table according to its flanking residues (rigid set: A, C, F, H, I, L, M, V, W, Y) and smoothed with triangular weights. Values >= 1.0 mark flexible loops/linkers.",
+        thresholds = "The default 7-residue window uses Karplus-Schulz triangular weights (0.25, 0.50, 0.75, 1.00, 0.75, 0.50, 0.25) / 4 with a 1.0 baseline.",
+        caveats = "Sequence-terminal residues have at most one flanking neighbor. High segmental flexibility correlates with surface exposure, protease accessibility, and linear B-cell epitopes.",
+        reference = "Karplus PA, Schulz GE (1985) Naturwissenschaften 72:212-213; AAindex KARP850101-KARP850103."
+      )
+    ),
+    secstruct_deleroux = list(
+      id = "secstruct_deleroux",
+      name = "Secondary Structure Propensity (Deleage-Roux)",
+      category = "Structural / Membrane",
+      y_label = "Conformational propensity",
+      y_label_fn = function(p) {
+        lbl <- switch(
+          p$ss_state,
+          sheet = "Beta-sheet propensity (Pb)",
+          turn = "Beta-turn propensity (Pt)",
+          coil = "Random-coil propensity (Pc)",
+          "Alpha-helix propensity (Pa)"
+        )
+        paste(lbl, "[Deleage-Roux]")
+      },
+      defaults = list(
+        window = 7L,
+        ss_state = "helix",
+        threshold = 1.0
+      ),
+      min_window = 3L,
+      direction = "above",
+      baseline = 1.0,
+      needs_peptides = FALSE,
+      region_note = "Predicted secondary-structure element",
+      region_note_fn = annotate_deleage_roux_regions,
+      validate_fn = function(p) {
+        if (!p$ss_state %in% c("helix", "sheet", "turn", "coil")) {
+          seqprofile_abort(
+            "Unknown secondary-structure state. Choose 'helix', 'sheet', 'turn', or 'coil'.",
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_deleage_roux(window_seq, ss_state = p$ss_state)
+      },
+      interpretation = list(
+        summary = "Sliding-window conformational propensity across all four Kabsch-Sander DSSP structural states (alpha-helix, beta-sheet, beta-turn, random coil) from Deleage & Roux (1987).",
+        reading = "Values above 1.0 indicate above-average propensity for the chosen state. The regions table compares all four states across each hit and flags whether the chosen state is dominant or competing.",
+        thresholds = "Default 7-residue window and 1.0 random-expectation baseline. Stack alpha-helix and beta-sheet tracks together to inspect structural domain architecture.",
+        caveats = "Single-residue conformational propensities ignore long-range beta-sheet hydrogen-bonding partners and evolutionary MSA context.",
+        reference = "Deleage G, Roux B (1987) Protein Eng 1(4):289-294 (AAindex DELR870101-DELR870104)."
+      )
+    ),
     betaturn_chou_fasman = list(
       id = "betaturn_chou_fasman",
       name = "Beta-Turn Propensity (Chou-Fasman)",
       category = "Structural / Membrane",
-      y_label = "Mean beta-turn propensity (Pt)",
-      defaults = list(window = 7L, threshold = 1.0),
+      y_label = "Positional bend probability (pt x 10^4)",
+      y_label_fn = function(p) {
+        if (identical(p$turn_mode, "positional")) {
+          "Positional bend probability (pt x 10^4)"
+        } else {
+          "Mean beta-turn propensity (Pt)"
+        }
+      },
+      defaults = list(
+        window = 4L,
+        turn_mode = "positional",
+        threshold = 0.75
+      ),
+      min_window = 4L,
+      direction = "above",
+      baseline = 0.75,
+      baseline_fn = function(p) {
+        if (identical(p$turn_mode, "positional")) 0.75 else 1.0
+      },
+      needs_peptides = FALSE,
+      region_note = "Predicted beta-turn region",
+      region_note_fn = annotate_chou_fasman_regions,
+      validate_fn = function(p) {
+        if (!p$turn_mode %in% c("positional", "propensity")) {
+          seqprofile_abort(
+            "Unknown Chou-Fasman mode. Choose 'positional' or 'propensity'.",
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_chou_fasman_turn(window_seq, turn_mode = p$turn_mode)
+      },
+      interpretation = list(
+        summary = "Chou & Fasman (1978) 4-position tetrapeptide beta-turn bend probability (pt = f_i * f_{i+1} * f_{i+2} * f_{i+3} x 10^4) with conformational competition annotation (Pt > 1.00 and Pa < Pt > Pb), or IEDB 1D Pt window averaging.",
+        reading = "In positional mode, peaks > 0.75 (x 10^-4) identify sequence tetrapeptides matching the stereochemical i..i+3 turn profile (e.g. Pro strongly favored at i+1 but disfavored at i+2); notes confirm whether Pt dominates Pa and Pb.",
+        thresholds = "Positional mode defaults to a 4-residue tetrapeptide window with Chou & Fasman's 0.75 (x 10^-4) cutoff. If switching to 1D 'propensity' mode (IEDB convention), set window = 7 and threshold = 1.0.",
+        caveats = "Positional bend probabilities span a wider dynamic range than 1D propensities because four site frequencies are multiplied.",
+        reference = "Chou PY, Fasman GD (1978) Adv Enzymol Relat Areas Mol Biol 47:45-148; AAindex CHOP780201-CHOP780203."
+      )
+    ),
+    coiled_coil_lupas = list(
+      id = "coiled_coil_lupas",
+      name = "Coiled-Coil Probability (Lupas COILS)",
+      category = "Structural / Membrane",
+      y_label = "Coiled-coil probability",
+      defaults = list(window = 28L, threshold = 0.50),
+      min_window = 14L,
+      direction = "above",
+      baseline = 0.50,
+      needs_peptides = FALSE,
+      region_note = "Predicted coiled-coil domain",
+      region_note_fn = annotate_coiled_coil_regions,
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_coiled_coil_lupas(window_seq)
+      },
+      interpretation = list(
+        summary = "Lupas, Van Dyke & Stock (1991) COILS / EMBOSS pepcoil coiled-coil probability, evaluating geometric-mean heptad (a-b-c-d-e-f-g) propensities across all 7 register frames and mapping the maximal score via coiled-coil vs. globular Gaussians (1:30 prior).",
+        reading = "Probabilities range from 0 to 1. Values >= 0.50 (and especially >= 0.80-0.99) indicate canonical alpha-helical coiled-coil oligomerization domains (e.g. leucine zippers). Clicking a region opens a 102.85-degree heptad helical wheel.",
+        thresholds = "Lupas et al. recommend a 28-residue (4-heptad) window for de novo coiled-coil discovery and 21 or 14 residues to resolve domain boundaries or short heptad repeats; default probability cutoff is 0.50.",
+        caveats = "Highly charged alpha-helices without true hydrophobic a/d packing can occasionally produce moderate scores at shorter (14-aa) windows; confirm core packing on the heptad wheel.",
+        reference = "Lupas A, Van Dyke M, Stock J (1991) Science 252(5009):1162-1164; EMBOSS pepcoil (Epepcoil.dat)."
+      )
+    ),
+    hmoment_eisenberg = list(
+      id = "hmoment_eisenberg",
+      name = "Amphiphilicity (Eisenberg hydrophobic moment)",
+      category = "Structural / Membrane",
+      y_label = "Hydrophobic moment (uH)",
+      defaults = list(window = 11L, angle = 100, threshold = NA_real_),
+      direction = "above",
+      baseline = NA_real_,
+      region_note = "Amphiphilic segment",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        Peptides::hmoment(window_seq, angle = p$angle, window = p$window)
+      },
+      interpretation = list(
+        summary = "Hydrophobic moment of each window: how strongly hydrophobic residues cluster on one face of a periodic structure with the chosen rotation angle per residue.",
+        reading = "Higher values = more amphiphilic (one hydrophobic and one polar face). Values are never negative. Low values mean hydrophobicity is spread evenly around the axis.",
+        thresholds = "Default window is 11 residues. Angles: 100 deg (alpha-helix), 102.85 deg (coiled-coil 3.5 res/turn), 120 deg (3_10/PPII helix), 160 deg (twisted beta-strand), 180 deg (flat beta-strand). Enter e.g. 0.35-0.50 to call amphiphilic helices and open the helical wheel.",
+        caveats = "The result is only meaningful if the segment really adopts the assumed periodicity; a high moment at 100 degrees does not prove that the segment is helical.",
+        reference = "Eisenberg D, Weiss RM, Terwilliger TC (1984) Proc Natl Acad Sci USA 81:140-144. Computed with Peptides::hmoment()."
+      )
+    ),
+    tm_von_heijne = list(
+      id = "tm_von_heijne",
+      name = "Transmembrane Helices (von Heijne TopPred)",
+      category = "Structural / Membrane",
+      y_label = "Trapezoidal GES hydropathy (kcal/mol)",
+      y_label_fn = function(p) {
+        switch(
+          p$tm_scale,
+          octanolScale_pH8 = "Trapezoidal Wimley-White octanol (-dG, kcal/mol)",
+          interfaceScale_pH8 = "Trapezoidal Wimley-White interface (-dG, kcal/mol)",
+          "Trapezoidal GES hydropathy (kcal/mol)"
+        )
+      },
+      defaults = list(
+        window = 21L,
+        tm_scale = "Engelman",
+        threshold = 0.6
+      ),
+      min_window = 11L,
+      direction = "above",
+      baseline = 1.0,
+      region_note = "Predicted TM helix",
+      split_regions_fn = split_von_heijne_regions,
+      region_note_fn = annotate_von_heijne_regions,
+      validate_fn = function(p) {
+        if (!p$tm_scale %in% c("Engelman", "octanolScale_pH8", "interfaceScale_pH8")) {
+          seqprofile_abort(
+            "Unknown transmembrane scale. Choose 'Engelman', 'octanolScale_pH8', or 'interfaceScale_pH8'.",
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_von_heijne_tm(window_seq, tm_scale = p$tm_scale)
+      },
+      interpretation = list(
+        summary = "TopPred sliding trapezoidal window (11-residue core + 5-residue flanking wedges = 21 aa) over the GES (Engelman) or Wimley-White membrane transfer scales, with peak-anchored positive-inside K+R topology and multi-helix hairpin splitting.",
+        reading = "High positive peaks indicate nonpolar transbilayer alpha-helices. Closely spaced TM hairpins are split at saddle valleys, and 15-aa flanks are measured outside each peak's 21-aa helix core so juxtamembrane K/R stop-transfer anchors are preserved.",
+        thresholds = "On the default GES scale, TopPred defines 0.6 as the putative TM cutoff (dashed red line) and 1.0 as the certain TM cutoff (solid grey line) over a 21-residue trapezoidal window.",
+        caveats = "N-terminal hydrophobic signal peptides frequently exceed the 1.0 cutoff; stack with the von Heijne Signal Peptide Cleavage predictor to distinguish cleavable signal peptides from TM1.",
+        reference = "von Heijne G (1992) J Mol Biol 225:487-494; Engelman DM et al. (1986) Annu Rev Biophys Biophys Chem 15:321-353; Wimley WC, White SH (1996) Nat Struct Biol 3:842-848."
+      )
+    ),
+    signal_peptide_vh = list(
+      id = "signal_peptide_vh",
+      name = "Signal Peptide Cleavage (von Heijne PWM)",
+      category = "Structural / Membrane",
+      y_label = "Cleavage log-odds weight score",
+      defaults = list(window = 15L, threshold = 3.5),
+      min_window = 15L,
+      max_window = 15L,
+      anchor_offset = 12L,
+      direction = "above",
+      baseline = 3.5,
+      needs_peptides = FALSE,
+      region_note = "Predicted signal-peptidase cleavage site",
+      region_note_fn = annotate_signal_von_heijne_regions,
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_signal_von_heijne(window_seq)
+      },
+      interpretation = list(
+        summary = "von Heijne (1986) / EMBOSS sigcleave 15-position (-13..-1, +1..+2) eukaryotic signal-peptidase I position-weight matrix derived from 161 aligned secretory signal sequences (Esig.euk), reported at the -1 residue immediately preceding the scissile bond.",
+        reading = "Sharp peaks >= 3.5 within the N-terminal ~15-70 residues pinpoint signal peptidase cleavage junctions (-1|+1) obeying the (-3, -1) small-neutral residue rule (Ala, Gly, Ser, Cys) downstream of a Leu/Val-rich hydrophobic core.",
+        thresholds = "Window is fixed at 15 residues (positions -13 to +2, anchored at residue -1) with the standard EMBOSS sigcleave cutoff of 3.5. Stack with TopPred to separate N-terminal signal peptides from true transmembrane helices.",
+        caveats = "Internal hydrophobic stretches (> 70 aa from the N-terminus) can occasionally mimic cleavage motifs; the regions table explicitly flags hits outside the canonical 1-70 aa N-terminal signal zone.",
+        reference = "von Heijne G (1986) Nucleic Acids Res 14(11):4683-4690 (PMC311474; EMBOSS sigcleave Esig.euk)."
+      )
+    ),
+    surface_emini = list(
+      id = "surface_emini",
+      name = "Surface Accessibility (Emini)",
+      category = "Structural / Membrane",
+      y_label = "Surface probability (Sn)",
+      defaults = list(window = 6L, threshold = 1.0),
       direction = "above",
       baseline = 1.0,
       needs_peptides = FALSE,
-      region_note = "Predicted beta-turn region",
-      score_fn = function(window_seq, p) {
-        score_chou_fasman_turn(window_seq)
+      region_note = "Surface-exposed segment",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_emini_surface(window_seq)
       },
       interpretation = list(
-        summary = "Mean Chou-Fasman beta-turn conformational parameter (Pt) over each window, highlighting regions enriched in turn-forming residues (Gly, Asn, Pro, Asp, Ser).",
-        reading = "Values above 1.0 indicate above-average beta-turn propensity. Exposed beta-turns frequently coincide with linear B-cell epitopes.",
-        thresholds = "The IEDB sliding-window convention uses a 7-residue window. A threshold of 1.0 marks windows above random-coil expectation; the sequence mean can be used for stricter peak picking.",
-        caveats = "This profile evaluates single-residue turn propensity only, not full 4-residue Chou-Fasman positional bend rules or competing alpha-helix/beta-sheet propensities.",
-        reference = "Chou PY, Fasman GD (1978) Adv Enzymol Relat Areas Mol Biol 47:45-148; scale values from IEDB B-Cell Analysis Resource."
+        summary = "Multiplicative surface probability Sn = prod(d_i) * (0.37)^(-w) of each window, estimating the likelihood that a stretch is exposed on the protein surface.",
+        reading = "Scores above 1.0 indicate an increased probability of surface exposure relative to an average hexapeptide. Because the formula is multiplicative, a single strongly buried residue sharply suppresses the window score.",
+        thresholds = "Emini et al. defined a 6-residue window with a threshold of 1.0. With an even window, the score is assigned to the residue just left of the midpoint (position 3 of residues 1-6).",
+        caveats = "Scores can span several orders of magnitude in highly charged loops, especially if the window is enlarged beyond 6-9 residues. Surface exposure is necessary for antibody binding but does not guarantee immunogenicity.",
+        reference = "Emini EA, Hughes JV, Perlow DS, Boger J (1985) J Virol 55(3):836-839; scale values from IEDB B-Cell Analysis Resource."
+      )
+    ),
+
+    # ── Disorder / Aggregation ───────────────────────────────────────────────
+    idr_foldindex = list(
+      id = "idr_foldindex",
+      name = "Intrinsically Disordered Regions (FoldIndex / Uversky CH)",
+      category = "Disorder / Aggregation",
+      y_label = "FoldIndex (IF; < 0 = disordered)",
+      defaults = list(
+        window = 51L,
+        pH = 7.4,
+        pKscale = "Lehninger",
+        threshold = 0.0
+      ),
+      min_window = 11L,
+      direction = "below",
+      baseline = 0.0,
+      needs_peptides = FALSE,
+      region_note = "Predicted intrinsically disordered region (IDR)",
+      validate_fn = function(p) {
+        if (!p$pKscale %in% names(SEQPROFILE_PK_SCALES)) {
+          seqprofile_abort(
+            sprintf(
+              "Unknown pKa scale '%s'. Choose one of: %s.",
+              p$pKscale,
+              paste(names(SEQPROFILE_PK_SCALES), collapse = ", ")
+            ),
+            "seqprofile_bad_param"
+          )
+        }
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_foldindex(
+          window_seq,
+          pH = p$pH,
+          pKscale = p$pKscale,
+          sequence = ctx$sequence,
+          starts = ctx$starts
+        )
+      },
+      interpretation = list(
+        summary = "Sliding-window FoldIndex (IF = 2.785 * <H_scaled> - |<R>| - 1.151) derived from the Uversky charge-hydropathy boundary, combining rescaled Kyte-Doolittle hydropathy and terminal-free polypeptide net charge per residue.",
+        reading = "Negative values (<= 0, shaded) predict intrinsically disordered / unfolded regions characterized by low mean hydrophobicity and high net charge; positive values (> 0) predict ordered, folded domains.",
+        thresholds = "Prilusky et al. (2005) recommend a 51-residue window and a 0.0 fold-boundary cutoff. For short peptides (< 51 aa), reduce the window size (e.g. 15-21 aa).",
+        caveats = "Neutral polar IDRs (e.g. Q/N/S/G-rich domains) with low net charge can score near or above 0; stack with Campen TOP-IDP or SEG Shannon Complexity to capture uncharged polar disorder.",
+        reference = "Prilusky J et al. (2005) Bioinformatics 21(16):3435-3438; Uversky VN, Gillespie JR, Fink AL (2000) Proteins 41(3):415-427."
+      )
+    ),
+    idr_topidp = list(
+      id = "idr_topidp",
+      name = "Compositional Disorder Propensity (Campen TOP-IDP)",
+      category = "Disorder / Aggregation",
+      y_label = "Mean TOP-IDP disorder propensity",
+      defaults = list(window = 21L, threshold = 0.0),
+      min_window = 5L,
+      direction = "above",
+      baseline = 0.0,
+      needs_peptides = FALSE,
+      region_note = "Disorder-promoting segment (TOP-IDP)",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_top_idp(window_seq)
+      },
+      interpretation = list(
+        summary = "Sliding-window intrinsic disorder propensity using the optimized Campen et al. (2008) TOP-IDP amino-acid scale (ranging from -0.884 for order-promoting Trp to +0.987 for disorder-promoting Pro).",
+        reading = "Positive values (> 0) indicate segments enriched in disorder-promoting residues (Pro, Glu, Lys, Ser, Gln, His, Asp, Arg, Gly); negative valleys mark aromatic/aliphatic folded cores.",
+        thresholds = "Default 21-residue window with a 0.0 order/disorder boundary. Unlike FoldIndex, TOP-IDP detects uncharged polar and Pro/Ser/Gln-rich disordered linkers.",
+        caveats = "Composition-based disorder propensity does not model coupled folding-upon-binding (MoRFs) or disulfide stabilization.",
+        reference = "Campen A et al. (2008) Protein Pept Lett 15(9):956-963."
+      )
+    ),
+    complexity_shannon = list(
+      id = "complexity_shannon",
+      name = "Low-Complexity Regions (SEG Shannon Entropy)",
+      category = "Disorder / Aggregation",
+      y_label = "Sequence entropy (bits; low = LCR)",
+      defaults = list(window = 12L, threshold = 2.2),
+      min_window = 5L,
+      direction = "below",
+      baseline = 2.2,
+      needs_peptides = FALSE,
+      region_note = "Low-complexity region (LCR)",
+      region_note_fn = annotate_shannon_regions,
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_shannon_complexity(window_seq)
+      },
+      interpretation = list(
+        summary = "Local Shannon amino-acid compositional entropy H = -sum(p_a * log2(p_a)) in bits per residue, following Wootton & Federhen's NCBI SEG trigger-window formulation.",
+        reading = "Lower values (<= 2.2 bits, shaded) identify low-complexity regions (LCRs), homorepeats, prion-like Q/N tracts, or Pro/Gly/Ser repeats; high values (~3.0-4.3 bits) indicate diverse globular sequence composition.",
+        thresholds = "Matches the classic SEG trigger window of 12 residues and K1 = 2.2 bits low-complexity cutoff. The regions table reports the dominant enriched residues of each LCR.",
+        caveats = "In shotgun proteomics, low-complexity stretches frequently yield shared, non-proteotypic, or poorly fragmenting peptides.",
+        reference = "Wootton JC, Federhen S (1993) Comput Chem 17(2):149-163."
+      )
+    ),
+    aggregation_aggrescan = list(
+      id = "aggregation_aggrescan",
+      name = "Aggregation Hotspots (AGGRESCAN a4v)",
+      category = "Disorder / Aggregation",
+      y_label = "Aggregation propensity (a4v)",
+      defaults = list(window = 7L, min_region_len = 5L, threshold = -0.02),
+      min_window = 5L,
+      direction = "above",
+      baseline = -0.02,
+      needs_peptides = FALSE,
+      region_note = "Aggregation hot spot area (HSA)",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_aggrescan(window_seq)
+      },
+      interpretation = list(
+        summary = "Sliding-window beta-aggregation propensity (a4v) computed from Conchillo-Sole et al.'s experimentally calibrated in vivo amyloid-beta mutational aggregation scale (a3v).",
+        reading = "Peaks above the -0.02 Hot Spot Threshold (HST) spanning at least 5 consecutive positions define Aggregation Hot Spot Areas (HSAs) prone to beta-sheet self-assembly, inclusion bodies, or poor aqueous solubility.",
+        thresholds = "Default 7-residue window (AGGRESCAN uses 5-11 aa), -0.02 published HST cutoff, and 5-position minimum region length.",
+        caveats = "In native folded proteins, high-a4v hydrophobic cores are often protected from aggregation unless exposed by thermal/chemical denaturation or proteolytic cleavage.",
+        reference = "Conchillo-Sole O et al. (2007) BMC Bioinformatics 8:65."
+      )
+    ),
+    binding_boman = list(
+      id = "binding_boman",
+      name = "Protein-Binding Potential (Boman Index)",
+      category = "Disorder / Aggregation",
+      y_label = "Boman index (kcal/mol)",
+      defaults = list(window = 11L, threshold = 2.48),
+      min_window = 5L,
+      direction = "above",
+      baseline = 2.48,
+      region_note = "High protein-binding potential segment",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_boman_binding(window_seq)
+      },
+      interpretation = list(
+        summary = "Sliding-window Boman potential protein-interaction index (-mean cyclohexane-to-water side-chain transfer free energy in kcal/mol, from Radzicka & Wolfenden 1988).",
+        reading = "Segments scoring >= 2.48 kcal/mol exhibit high polar/charged protein-receptor binding potential; low or negative segments (< 1.0 kcal/mol) favor lipid-membrane partitioning typical of antimicrobial or lytic peptides.",
+        thresholds = "Default 11-residue window with Boman's published 2.48 kcal/mol high-binding cutoff.",
+        caveats = "Reflects local polar solubility and hydrogen-bonding/salt-bridge capacity rather than structural shape complementarity.",
+        reference = "Boman HG (2003) J Intern Med 254(3):197-215; Radzicka A, Wolfenden R (1988) Biochemistry 27:1664-1670. Computed via Peptides::boman()."
+      )
+    ),
+
+    # ── Immunogenicity / Epitopes ────────────────────────────────────────────
+    antigenicity_jw = list(
+      id = "antigenicity_jw",
+      name = "Antigenic Index (Jameson-Wolf)",
+      category = "Immunogenicity / Epitopes",
+      y_label = "Antigenic Index (AI)",
+      defaults = list(window = 7L, broaden = TRUE, threshold = 0.5),
+      min_window = 6L,
+      direction = "above",
+      baseline = 0.0,
+      region_note = "Predicted antigenic peak",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_jameson_wolf(
+          window_seq,
+          broaden = isTRUE(p$broaden),
+          sequence = ctx$sequence,
+          starts = ctx$starts
+        )
+      },
+      interpretation = list(
+        summary = "Full 5-component Jameson & Wolf linear epitope index combining discretized Hopp-Woods hydrophilicity (0.30), centred 6-aa Emini surface probability (0.15), 3-table Karplus-Schulz flexibility (0.15), positional/competitive Chou-Fasman beta-turn (0.20), and Deleage-Roux turn/coil class (0.20).",
+        reading = "Scores span [-0.60, +1.70]. Strong positive peaks (>= 0.5-1.0) highlight hydrophilic, flexible, surface-exposed turns and coils; buried helices and beta-strands are suppressed.",
+        thresholds = "Default 7-residue window, +/-4-residue peak broadening enabled around local non-helical peaks > 1.0, and a 0.5 threshold (0.0 baseline). Uncheck peak broadening to inspect unsmoothed discretized scores.",
+        caveats = "Uses Deleage-Roux 4-state conformational dominance for the second 0.20 turn/coil weight alongside Chou-Fasman positional bend rules.",
+        reference = "Jameson BA, Wolf H (1988) Comput Appl Biosci 4(1):181-186; Wolf H et al. (1988) Comput Appl Biosci 4(1):187-191."
+      )
+    ),
+    antigenicity_kolaskar = list(
+      id = "antigenicity_kolaskar",
+      name = "Antigenicity (Kolaskar-Tongaonkar)",
+      category = "Immunogenicity / Epitopes",
+      y_label = "Antigenic propensity",
+      defaults = list(
+        window = 7L,
+        auto_threshold = TRUE,
+        min_region_len = 6L,
+        threshold = 1.0
+      ),
+      direction = "above",
+      baseline = 1.0,
+      needs_peptides = FALSE,
+      region_note = "Predicted antigenic determinant",
+      score_fn = function(window_seq, p, ctx = NULL) {
+        score_kolaskar_tongaonkar(window_seq)
+      },
+      interpretation = list(
+        summary = "Semi-empirical B-cell antigenic propensity averaged over heptapeptide windows, applying Kolaskar & Tongaonkar's adaptive whole-protein average cutoff rule and 6-residue minimum determinant length.",
+        reading = "Values above the threshold indicate segments enriched in experimentally observed linear B-cell epitope residues (Cys, Val, Leu, Tyr, Ile).",
+        thresholds = "Follows the published Kolaskar-Tongaonkar (1990) rule by default: threshold = 1.0 when protein mean >= 1.0, or threshold = protein mean when < 1.0, requiring >= 6 contiguous positions. Disable adaptive threshold to set a custom manual cutoff.",
+        caveats = "Hydrophobic residues carry high propensities when surface-exposed, so buried hydrophobic cores can also cross 1.0; cross-check with Emini surface accessibility or Jameson-Wolf.",
+        reference = "Kolaskar AS, Tongaonkar PC (1990) FEBS Lett 276(1-2):172-174; EMBOSS antigenic / IEDB B-Cell Analysis Resource."
       )
     ),
     immunogenicity_calis = list(
@@ -1812,14 +3200,18 @@ seqprofile_registry <- function() {
       baseline = 0,
       needs_peptides = FALSE,
       region_note = "Predicted immunogenic MHC-I peptide",
-      score_fn = function(window_seq, p) {
+      region_note_fn = annotate_calis_regions,
+      validate_fn = function(p) {
+        parse_calis_mask(p$mask, p$window)
+      },
+      score_fn = function(window_seq, p, ctx = NULL) {
         score_calis_immunogenicity(window_seq, mask = p$mask)
       },
       interpretation = list(
         summary = "Position-weighted sum of amino acid log-enrichment scores across each candidate MHC class I peptide (9-mer or longer), emphasizing TCR-facing residues (positions 4-6) enriched in large/aromatic amino acids (Trp, Ile, Phe, Glu).",
-        reading = "Higher positive scores indicate a greater likelihood of T-cell recognition once presented on MHC-I; negative scores indicate depletion of immunogenic features.",
-        thresholds = "Default window is 9 residues (standard MHC-I peptide length) with anchor positions 1, 2, and C-terminus masked ('1,2,C') and threshold 0. Longer windows (>=10 aa) replicate IEDB's central-weight insertion.",
-        caveats = "Calis et al. models TCR recognition of peptides already bound to MHC-I; it does not predict HLA binding affinity or proteasomal cleavage. Combine top windows with an MHC-I binding predictor.",
+        reading = "Higher positive scores indicate greater likelihood of CD8+ T-cell recognition once presented on MHC-I. The regions table explicitly reports the highest-scoring full L-mer peptide sequence and its exact start-end coordinates.",
+        thresholds = "Default window is 9 residues with anchor mask '1,2,C' and threshold 0. Note that P1, P2, and C-term already carry 0 KL weight in Calis Table 2; use allele anchor presets (e.g. '1,2,3,5,C' for HLA-B*08:01) to mask auxiliary internal anchors.",
+        caveats = "Models TCR recognition of pMHC-I complexes rather than HLA binding affinity or proteasomal cleavage.",
         reference = "Calis JJA et al. (2013) PLoS Comput Biol 9(10):e1003266 (IEDB Class I Immunogenicity)."
       )
     )
@@ -1830,6 +3222,7 @@ seqprofile_registry <- function() {
 SEQPROFILE_CATEGORIES <- c(
   "Physicochemical",
   "Structural / Membrane",
+  "Disorder / Aggregation",
   "Immunogenicity / Epitopes"
 )
 
@@ -1887,10 +3280,31 @@ run_seq_profile <- function(sequence, algorithm_id, params = list()) {
     value <- params[[nm]]
     if (length(value) == 1) p[[nm]] <- value
   }
+  # Explicit caller threshold overrides disable auto_threshold unless explicitly requested
+  if (
+    !is.null(p$auto_threshold) &&
+      "threshold" %in% names(params) &&
+      length(params$threshold) == 1L &&
+      !("auto_threshold" %in% names(params) && isTRUE(params$auto_threshold))
+  ) {
+    p$auto_threshold <- FALSE
+  }
+
   min_w <- if (!is.null(spec$min_window)) as.integer(spec$min_window) else 2L
+  max_w <- if (!is.null(spec$max_window)) as.integer(spec$max_window) else Inf
   if (is.na(p$window) || p$window < min_w || p$window != round(p$window)) {
     seqprofile_abort(
       sprintf("Window size must be a whole number of at least %d.", min_w),
+      "seqprofile_bad_param"
+    )
+  }
+  if (is.finite(max_w) && p$window > max_w) {
+    seqprofile_abort(
+      if (min_w == max_w) {
+        sprintf("Window size for %s is fixed at %d residues.", spec$name, min_w)
+      } else {
+        sprintf("Window size must be between %d and %d.", min_w, max_w)
+      },
       "seqprofile_bad_param"
     )
   }
@@ -1901,29 +3315,86 @@ run_seq_profile <- function(sequence, algorithm_id, params = list()) {
   if (!is.null(p$angle) && is.na(p$angle)) {
     seqprofile_abort("Rotation angle is missing.", "seqprofile_bad_param")
   }
+  if (!is.null(p$min_region_len)) {
+    if (
+      is.na(p$min_region_len) ||
+        p$min_region_len < 1 ||
+        p$min_region_len != round(p$min_region_len)
+    ) {
+      seqprofile_abort(
+        "Minimum region length must be a whole number of at least 1.",
+        "seqprofile_bad_param"
+      )
+    }
+    p$min_region_len <- as.integer(p$min_region_len)
+  }
+  if (!is.null(spec$validate_fn)) {
+    spec$validate_fn(p)
+  }
   p$threshold <- as.numeric(p$threshold)
 
-  profile <- seqprofile_windows(sequence, p$window)
+  profile <- seqprofile_windows(
+    sequence,
+    p$window,
+    anchor_offset = spec$anchor_offset
+  )
+  all_starts <- seq_len(nchar(sequence) - p$window + 1L)
   scorable <- !grepl("[^ACDEFGHIKLMNPQRSTVWY]", profile$window_seq)
   profile$score <- NA_real_
   if (any(scorable)) {
+    ctx <- list(sequence = sequence, starts = all_starts[scorable])
     profile$score[scorable] <- as.numeric(
-      spec$score_fn(profile$window_seq[scorable], p)
+      spec$score_fn(profile$window_seq[scorable], p, ctx)
     )
   }
+
+  # Adaptive whole-protein mean threshold (Kolaskar & Tongaonkar 1990 rule)
+  if (isTRUE(p$auto_threshold) && any(scorable)) {
+    mean_sc <- mean(profile$score, na.rm = TRUE)
+    p$threshold <- if (is.finite(mean_sc) && mean_sc < 1.0) mean_sc else 1.0
+  }
+
+  inclusive <- if (!is.null(spec$inclusive_fn)) {
+    isTRUE(spec$inclusive_fn(p))
+  } else if (!is.null(spec$inclusive)) {
+    isTRUE(spec$inclusive)
+  } else {
+    TRUE
+  }
+
   profile$above_thr <- if (is.na(p$threshold)) {
     NA
   } else if (spec$direction == "above") {
-    profile$score >= p$threshold
+    if (inclusive) profile$score >= p$threshold else profile$score > p$threshold
   } else {
-    profile$score <= p$threshold
+    if (inclusive) profile$score <= p$threshold else profile$score < p$threshold
   }
 
-  regions <- extract_profile_regions(profile, p$threshold, spec$direction)
+  regions <- extract_profile_regions(
+    profile,
+    p$threshold,
+    spec$direction,
+    inclusive = inclusive
+  )
+  if (!is.null(spec$split_regions_fn) && nrow(regions) > 0L) {
+    regions <- spec$split_regions_fn(regions, profile, sequence, p)
+  }
+  if (!is.null(p$min_region_len) && p$min_region_len > 1L && nrow(regions) > 0L) {
+    regions <- regions[regions$length >= p$min_region_len, , drop = FALSE]
+    regions$region_id <- seq_len(nrow(regions))
+    rownames(regions) <- NULL
+  }
   regions$note <- if (!is.null(spec$region_note_fn) && nrow(regions) > 0L) {
     spec$region_note_fn(regions, sequence, p)
   } else {
     rep(spec$region_note, nrow(regions))
+  }
+
+  y_lbl <- if (!is.null(spec$y_label_fn)) spec$y_label_fn(p) else spec$y_label
+  base_val <- if (!is.null(spec$baseline_fn)) {
+    spec$baseline_fn(p)
+  } else {
+    spec$baseline
   }
 
   has_score <- any(scorable)
@@ -1961,9 +3432,9 @@ run_seq_profile <- function(sequence, algorithm_id, params = list()) {
     regions = regions,
     global_stats = global_stats,
     interpretation = spec$interpretation,
-    y_label = spec$y_label,
+    y_label = y_lbl,
     direction = spec$direction,
-    baseline = spec$baseline,
+    baseline = base_val,
     masked_residues = sort(setdiff(
       unique(strsplit(sequence, "")[[1]]),
       SEQPROFILE_AA
@@ -2097,9 +3568,12 @@ plot_seq_profile <- function(result, consensus = NULL) {
       size = 0.7,
       na.rm = TRUE
     )) +
+    ggplot2::scale_x_continuous(
+      limits = c(1L, max(1L, nchar(result$sequence)))
+    ) +
     ggplot2::labs(
       title = result$algorithm_name,
-      x = "Residue position (window centre)",
+      x = "Residue position (window anchor / centre)",
       y = result$y_label
     )
 }
@@ -2307,10 +3781,11 @@ seqprofile_wheel_segment <- function(
   ) {
     seqprofile_abort("Unknown region.", "seqprofile_bad_param")
   }
+  n_seq <- nchar(result$sequence)
   window <- result$params$window
   left <- (window - 1L) %/% 2L
-  lo <- regions$start[region] - left
-  hi <- regions$end[region] + (window - 1L - left)
+  lo <- max(1L, regions$start[region] - left)
+  hi <- min(n_seq, regions$end[region] + (window - 1L - left))
   truncated <- (hi - lo + 1L) > max_len
   if (truncated) {
     centred <- regions$peak_pos[region] - (wheel_len - 1L) %/% 2L
@@ -2471,12 +3946,41 @@ SEQPROFILE_ENZYMES <- list(
     terminus = "C",
     blocked_by = "P"
   ),
-  gluc = list(name = "GluC", residues = "E", terminus = "C", blocked_by = "P"),
+  lysc = list(
+    name = "LysC",
+    residues = "K",
+    terminus = "C",
+    blocked_by = ""
+  ),
+  argc = list(
+    name = "ArgC",
+    residues = "R",
+    terminus = "C",
+    blocked_by = "P"
+  ),
+  gluc = list(
+    name = "GluC (bicarbonate, E)",
+    residues = "E",
+    terminus = "C",
+    blocked_by = "P"
+  ),
+  gluc_phos = list(
+    name = "GluC (phosphate, D/E)",
+    residues = "DE",
+    terminus = "C",
+    blocked_by = "P"
+  ),
   lysn = list(name = "LysN", residues = "K", terminus = "N", blocked_by = ""),
   aspn = list(name = "AspN", residues = "D", terminus = "N", blocked_by = ""),
   chymotrypsin = list(
     name = "Chymotrypsin",
     residues = "FWYL",
+    terminus = "C",
+    blocked_by = "P"
+  ),
+  chymotrypsin_high = list(
+    name = "Chymotrypsin (high spec., F/W/Y)",
+    residues = "FWY",
     terminus = "C",
     blocked_by = "P"
   ),
