@@ -29,9 +29,13 @@ test_that("trypsin cuts after K/R but not before P", {
 test_that("each preset enzyme applies its rule", {
   seqs <- function(x, enzyme) run_seq_digest(x, enzyme)$peptides$sequence
   expect_equal(seqs("AAEAAEPAA", "gluc"), c("AAE", "AAEPAA"))
+  expect_equal(seqs("AAEAAEPADA", "gluc_phos"), c("AAE", "AAEPAD", "A"))
+  expect_equal(seqs("AAKAAKPRA", "lysc"), c("AAK", "AAK", "PRA"))
+  expect_equal(seqs("AARAARPAA", "argc"), c("AAR", "AARPAA"))
   expect_equal(seqs("AAKAAKA", "lysn"), c("AA", "KAA", "KA"))
   expect_equal(seqs("AADAAD", "aspn"), c("AA", "DAA", "D"))
   expect_equal(seqs("SFPSWSYSLS", "chymotrypsin"), c("SFPSW", "SY", "SL", "S"))
+  expect_equal(seqs("SFPSWSYSLS", "chymotrypsin_high"), c("SFPSW", "SY", "SLS"))
   expect_equal(seqs("SSASGPSVS", "elastase"), c("SSA", "SGPSV", "S"))
   expect_setequal(
     unname(seqprofile_enzyme_choices()),
