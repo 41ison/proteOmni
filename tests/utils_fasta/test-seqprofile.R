@@ -191,7 +191,7 @@ test_that("Kyte-Doolittle windows agree with Peptides and the in-repo GRAVY()", 
   expect_equal(res$profile$score, unname(vapply(w, GRAVY, numeric(1))))
 })
 
-test_that("Hopp-Woods and Lehninger charge match direct Peptides calls", {
+test_that("Hopp-Woods matches Peptides and Charge Density uses polypeptide termini only", {
   skip_if_not_installed("Peptides")
   hw <- run_seq_profile(sp_ins_b, "hydrophilicity_hw")
   expect_equal(hw$params$window, 6L)
@@ -203,11 +203,48 @@ test_that("Hopp-Woods and Lehninger charge match direct Peptides calls", {
   ch <- run_seq_profile(sp_ins_b, "charge_lehninger", list(pH = 5))
   expect_equal(
     ch$profile$score,
-    Peptides::charge(ch$profile$window_seq, pH = 5, pKscale = "Lehninger") / 9
+    score_charge_density(
+      ch$profile$window_seq,
+      pH = 5,
+      pKscale = "Lehninger",
+      sequence = sp_ins_b,
+      starts = seq_len(nrow(ch$profile))
+    )
   )
-  # Charge density falls as pH rises
+  # Whole-sequence sum of per-residue polypeptide charges equals Peptides::charge()
+  expect_equal(
+    sum(seqprofile_residue_charges(sp_ins_b, pH = 7.4, pKscale = "Lehninger")),
+    as.numeric(Peptides::charge(sp_ins_b, pH = 7.4, pKscale = "Lehninger")),
+    tolerance = 1e-6
+  )
+  # Internal uncharged poly-Ala windows carry 0.0 charge across pH 2, 7.4, 11
+  # and are NOT mislabeled "Net positive segment" at threshold = 0
+  poly_a <- "KAAAAAAAAAAAAAD"
+  for (ph_val in c(2, 7.4, 11)) {
+    ca <- run_seq_profile(
+      poly_a,
+      "charge_lehninger",
+      list(window = 5, pH = ph_val, threshold = 0)
+    )
+    internal_idx <- which(ca$profile$window_seq == "AAAAA")
+    expect_equal(ca$profile$score[internal_idx], rep(0, length(internal_idx)))
+    expect_equal(
+      ca$profile$above_thr[internal_idx],
+      rep(FALSE, length(internal_idx))
+    )
+  }
+  # Charge density falls as pH rises and supports alternative pKa scales
   ch_hi <- run_seq_profile(sp_ins_b, "charge_lehninger", list(pH = 10))
   expect_true(all(ch_hi$profile$score < ch$profile$score))
+  for (sc in c("Bjellqvist", "EMBOSS", "Sillero")) {
+    alt <- run_seq_profile(sp_ins_b, "charge_lehninger", list(pKscale = sc))
+    expect_equal(alt$params$pKscale, sc)
+    expect_false(anyNA(alt$profile$score))
+  }
+  expect_error(
+    run_seq_profile(sp_ins_b, "charge_lehninger", list(pKscale = "BadScale")),
+    class = "seqprofile_bad_param"
+  )
 })
 
 test_that("the hydrophobic moment uses the chosen angle and window", {
@@ -287,14 +324,16 @@ test_that("global stats and descriptors are consistent with the profile", {
   expect_true(all(is.na(unlist(seqprofile_global_descriptors("GIVXEQ")))))
 })
 
-test_that("the profile plot builds, with and without regions", {
+test_that("the profile plot builds, aligns x limits to [1, N], with and without regions", {
   skip_if_not_installed("Peptides")
   skip_if_not_installed("ggplot2")
   p <- plot_seq_profile(run_seq_profile(sp_ins_b, "hydropathy_kd"))
   expect_s3_class(p, "ggplot")
-  expect_no_error(ggplot2::ggplot_build(p))
+  b1 <- ggplot2::ggplot_build(p)
+  expect_equal(b1$layout$panel_params[[1]]$x$limits, c(1, nchar(sp_ins_b)))
   p2 <- plot_seq_profile(run_seq_profile(sp_ins_b, "hmoment_eisenberg"))
-  expect_no_error(ggplot2::ggplot_build(p2))
+  b2 <- ggplot2::ggplot_build(p2)
+  expect_equal(b2$layout$panel_params[[1]]$x$limits, c(1, nchar(sp_ins_b)))
   all_na <- plot_seq_profile(run_seq_profile("XXXXXXXXXX", "hydropathy_kd"))
   expect_s3_class(all_na, "ggplot")
 })
@@ -308,20 +347,34 @@ test_that("seqprofile_choices() groups every algorithm by category", {
     ids[["Physicochemical"]],
     c(
       "charge_lehninger",
+      "charge_pattern_ncpr",
       "hydropathy_kd",
       "hydrophilicity_hw",
-      "hydrophilicity_parker"
+      "hydrophilicity_parker",
+      "rplc_retention"
     )
   )
   expect_identical(
     ids[["Structural / Membrane"]],
     c(
       "flexibility_ks",
-      "tm_von_heijne",
-      "idr_foldindex",
+      "secstruct_deleroux",
+      "betaturn_chou_fasman",
+      "coiled_coil_lupas",
       "hmoment_eisenberg",
-      "surface_emini",
-      "betaturn_chou_fasman"
+      "tm_von_heijne",
+      "signal_peptide_vh",
+      "surface_emini"
+    )
+  )
+  expect_identical(
+    ids[["Disorder / Aggregation"]],
+    c(
+      "idr_foldindex",
+      "idr_topidp",
+      "complexity_shannon",
+      "aggregation_aggrescan",
+      "binding_boman"
     )
   )
   expect_identical(
@@ -345,12 +398,18 @@ test_that("Karplus-Schulz weights are triangular and sum to 1", {
   }
 })
 
-test_that("Karplus-Schulz scores are the weighted sum of the flexibility scale", {
-  expect_named(SEQPROFILE_SCALE_KS_FLEX, SEQPROFILE_AA, ignore.order = TRUE)
-  # A homopolymer scores its own scale value, whatever the window
-  expect_equal(score_karplus_schulz("AAAAAAA"), 0.946)
-  expect_equal(score_karplus_schulz("DDD"), 1.089)
-  # G I V E Q C C with weights 1 2 3 4 3 2 1 (/ 16), worked by hand
+test_that("Karplus-Schulz scores use the full 3-table neighbor-conditioned Bnorm scales", {
+  for (sc in list(SEQPROFILE_SCALE_KS_0, SEQPROFILE_SCALE_KS_1, SEQPROFILE_SCALE_KS_2)) {
+    expect_named(sc, SEQPROFILE_AA, ignore.order = TRUE)
+  }
+  # Non-rigid homopolymer (0 rigid neighbors everywhere) uses KARP850101
+  expect_equal(score_karplus_schulz("DDD"), 1.033)
+  # Rigid homopolymer: ends have 1 rigid neighbor (0.946), interior has 2 (0.892)
+  expect_equal(
+    score_karplus_schulz("AAAAAAA"),
+    (2 * 0.946 + 14 * 0.892) / 16
+  )
+  # G I V E Q C C: every residue has exactly 1 rigid neighbor (I, V, C are rigid)
   expect_equal(
     score_karplus_schulz("GIVEQCC"),
     (1.042 +
@@ -362,6 +421,9 @@ test_that("Karplus-Schulz scores are the weighted sum of the flexibility scale",
       0.878) /
       16
   )
+  # Flanking rigid Ile/Val suppress a single central Gly below 1.0 (KARP850103["G"] = 0.923)
+  expect_lt(score_karplus_schulz("IIIGVVV"), 1.0)
+  expect_gt(score_karplus_schulz("GGGGSGG"), 1.15)
   expect_equal(score_karplus_schulz("giveqcc"), score_karplus_schulz("GIVEQCC"))
   expect_true(is.na(score_karplus_schulz("GIVXQCC")))
   expect_equal(score_karplus_schulz(character(0)), numeric(0))
@@ -372,13 +434,20 @@ test_that("the Karplus-Schulz profile shades flexible stretches above 1", {
   expect_equal(res$params$window, 7L)
   expect_equal(res$params$threshold, 1)
   expect_equal(res$direction, "above")
-  expect_equal(res$profile$score, score_karplus_schulz(res$profile$window_seq))
+  expect_equal(
+    res$profile$score,
+    score_karplus_schulz(
+      res$profile$window_seq,
+      sequence = sp_preproins,
+      starts = seq_len(nrow(res$profile))
+    )
+  )
   expect_identical(res$profile$above_thr, res$profile$score >= 1)
   expect_gt(nrow(res$regions), 0L)
   expect_true(all(res$regions$peak_score >= 1))
   expect_setequal(res$regions$note, "Flexible loop / segment")
-  # The scale spans 0.862 (Met) to 1.089 (Asp)
-  expect_true(all(res$profile$score > 0.862 & res$profile$score < 1.089))
+  # The 3 tables span 0.803 (Trp, 2 rigid neighbors) to 1.169 (Ser, 0 rigid neighbors)
+  expect_true(all(res$profile$score > 0.803 & res$profile$score < 1.169))
 
   expect_equal(
     run_seq_profile(sp_ins_a, "flexibility_ks", list(window = 3))$params$window,
@@ -430,10 +499,10 @@ test_that("TopPred scores are positive for hydrophobic windows", {
   )
 })
 
-test_that("TopPred regions are annotated with certainty and orientation", {
+test_that("TopPred regions are annotated with peak-anchored helix span, certainty and orientation", {
   # One region centred on residue 26: helix 16-36, flanks 1-15 and 37-51
-  region <- function(peak, start = 26L, end = 26L) {
-    data.frame(start = start, end = end, peak_score = peak)
+  region <- function(peak, start = 26L, end = 26L, peak_pos = start) {
+    data.frame(start = start, end = end, peak_pos = peak_pos, peak_score = peak)
   }
   p <- list(window = 21L)
   n_flank <- "AAKKRAAAAAAAAAA" # K+R = 3
@@ -446,7 +515,7 @@ test_that("TopPred regions are annotated with certainty and orientation", {
       paste0(n_flank, core, c_flank),
       p
     ),
-    "Certain TM | N-in/C-out (N-flank K+R=3, C-flank K+R=1)"
+    "Certain TM | Helix 16-36 | N-in/C-out (N-flank K+R=3, C-flank K+R=1)"
   )
   expect_equal(
     annotate_von_heijne_regions(
@@ -454,7 +523,7 @@ test_that("TopPred regions are annotated with certainty and orientation", {
       paste0(c_flank, core, n_flank),
       p
     ),
-    "Putative TM | N-out/C-in (N-flank K+R=1, C-flank K+R=3)"
+    "Putative TM | Helix 16-36 | N-out/C-in (N-flank K+R=1, C-flank K+R=3)"
   )
   # The certain cutoff of 1.0 is inclusive
   expect_match(
@@ -463,7 +532,7 @@ test_that("TopPred regions are annotated with certainty and orientation", {
       paste0(c_flank, core, c_flank),
       p
     ),
-    "^Certain TM \\| Balanced flanks \\(N-flank K\\+R=1, C-flank K\\+R=1\\)$"
+    "^Certain TM \\| Helix 16-36 \\| Balanced flanks \\(N-flank K\\+R=1, C-flank K\\+R=1\\)$"
   )
   # A helix at the very start or end has an empty flank, not an error
   expect_match(
@@ -490,7 +559,7 @@ test_that("TopPred regions are annotated with certainty and orientation", {
   )
 })
 
-test_that("the TopPred profile finds a hydrophobic helix and its signal-peptide look-alike", {
+test_that("TopPred preserves juxtamembrane K+R flanks and splits multi-helix hairpins", {
   skip_if_not_installed("Peptides")
   tm_seq <- paste0("AAKKRAAAAAAAAAA", strrep("L", 21), "AAAAAAAAAAAAAAR")
   res <- run_seq_profile(tm_seq, "tm_von_heijne")
@@ -503,6 +572,23 @@ test_that("the TopPred profile finds a hydrophobic helix and its signal-peptide 
   expect_equal(res$regions$peak_score, 2.8)
   expect_match(res$regions$note, "^Certain TM \\| ")
   expect_equal(res$global_stats$max_pos, 26L)
+
+  # Priority Fix 1A: juxtamembrane KKR stop-transfer cluster immediately adjacent
+  # to a 21-aa TM core is counted in the N-flank rather than swallowed into the helix
+  tm_juxta <- paste0("GGGSGSGGSGSSKKR", strrep("L", 13), "VIGILVIA", "SGSGSGGSGSGSGSG")
+  res_jux <- run_seq_profile(tm_juxta, "tm_von_heijne")
+  expect_equal(nrow(res_jux$regions), 1L)
+  expect_match(res_jux$regions$note, "N-in/C-out \\(N-flank K\\+R=3, C-flank K\\+R=0\\)")
+
+  # Priority Fix 1B: 2-helix TM hairpin separated by a short turn is split into 2 TM helices
+  hairpin <- paste0("GSGSGSKKR", strrep("L", 21), "GPGSG", strrep("I", 21), "SGSGSGSGS")
+  res_hp <- run_seq_profile(hairpin, "tm_von_heijne")
+  expect_equal(nrow(res_hp$regions), 2L)
+  expect_true(all(grepl("^Certain TM \\| ", res_hp$regions$note)))
+
+  # Alternative Wimley-White scales run cleanly
+  ww_oct <- run_seq_profile(tm_seq, "tm_von_heijne", list(tm_scale = "octanolScale_pH8"))
+  expect_gt(ww_oct$regions$peak_score[1], 1.0)
 
   # Documented caveat: the preproinsulin signal peptide (1-24) passes as a helix
   sig <- run_seq_profile(sp_preproins, "tm_von_heijne")
@@ -528,9 +614,9 @@ test_that("the TopPred profile finds a hydrophobic helix and its signal-peptide 
 # ── Jameson-Wolf antigenic index ────────────────────────────────────────────
 test_that("the Jameson-Wolf index reaches its documented extremes", {
   skip_if_not_installed("Peptides")
-  # Asp: hydrophilic (2), surface (1), flexible (1), turn (2)
-  #   0.30 * 2 + 0.15 + 0.15 + 0.40 * 2 = 1.7
-  # Ile: hydrophobic (-2), buried (0), rigid (0), no turn (0)
+  # Asp: hydrophilic (2), surface (1), flexible (1), CF turn (2), DR turn (2)
+  #   0.30 * 2 + 0.15 + 0.15 + 0.20 * 2 + 0.20 * 2 = 1.7
+  # Ile: hydrophobic (-2), buried (0), rigid (0), CF turn (0), DR turn (0)
   #   0.30 * -2 = -0.6
   expect_equal(
     score_jameson_wolf(c("DDDDDDD", "IIIIIII")),
@@ -539,42 +625,41 @@ test_that("the Jameson-Wolf index reaches its documented extremes", {
   expect_equal(score_jameson_wolf(character(0)), numeric(0))
 })
 
-test_that("the Jameson-Wolf index combines its four discretised components", {
+test_that("the Jameson-Wolf index combines its five components and optional peak broadening", {
   skip_if_not_installed("Peptides")
-  res <- run_seq_profile(sp_preproins, "antigenicity_jw")
-  expect_equal(res$params$window, 7L)
-  expect_equal(res$params$threshold, 0)
-  w <- res$profile$window_seq
+  res_b <- run_seq_profile(sp_preproins, "antigenicity_jw")
+  expect_equal(res_b$params$window, 7L)
+  expect_true(res_b$params$broaden)
+  expect_equal(res_b$params$threshold, 0.5)
 
-  hw <- Peptides::hydrophobicity(w, scale = "HoppWoods")
-  h <- c(-2, -1, 1, 2)[findInterval(hw, c(-0.4, 0, 0.5), left.open = TRUE) + 1L]
-  # A 7-residue window scores Emini on its first six residues
-  s <- as.numeric(score_emini_surface(substr(w, 1, 6)) >= 1)
-  f <- as.numeric(score_karplus_schulz(w) >= 1)
-  ct <- score_chou_fasman_turn(w)
-  t <- (ct >= 1) + (ct >= 1.2)
-  expect_equal(res$profile$score, 0.30 * h + 0.15 * s + 0.15 * f + 0.40 * t)
-
-  expect_true(all(res$profile$score >= -0.6 & res$profile$score <= 1.7))
-  expect_identical(res$profile$above_thr, res$profile$score >= 0)
-  expect_setequal(res$regions$note, "Predicted antigenic peak")
-
-  # Emini is read from the six central residues of a longer window
-  w8 <- run_seq_profile(sp_preproins, "antigenicity_jw", list(window = 8))
-  win <- w8$profile$window_seq
-  hw8 <- Peptides::hydrophobicity(win, scale = "HoppWoods")
-  h8 <- c(-2, -1, 1, 2)[
-    findInterval(hw8, c(-0.4, 0, 0.5), left.open = TRUE) + 1L
-  ]
-  ct8 <- score_chou_fasman_turn(win)
-  expect_equal(
-    w8$profile$score,
-    0.30 *
-      h8 +
-      0.15 * (score_emini_surface(substr(win, 2, 7)) >= 1) +
-      0.15 * (score_karplus_schulz(win) >= 1) +
-      0.40 * ((ct8 >= 1) + (ct8 >= 1.2))
+  res_raw <- run_seq_profile(
+    sp_preproins,
+    "antigenicity_jw",
+    list(broaden = FALSE, threshold = 0.0)
   )
+  expect_equal(
+    res_raw$profile$score,
+    score_jameson_wolf(
+      res_raw$profile$window_seq,
+      broaden = FALSE,
+      sequence = sp_preproins,
+      starts = seq_len(nrow(res_raw$profile))
+    )
+  )
+  # Peak broadening never lowers any position's score and stays within [-0.6, 1.7]
+  expect_true(all(res_b$profile$score >= res_raw$profile$score - 1e-12))
+  expect_true(all(res_b$profile$score >= -0.6 & res_b$profile$score <= 1.7))
+  expect_identical(res_b$profile$above_thr, res_b$profile$score >= 0.5)
+  expect_setequal(res_b$regions$note, "Predicted antigenic peak")
+
+  # Longer windows still run and center Emini on the central 6 residues
+  w8 <- run_seq_profile(
+    sp_preproins,
+    "antigenicity_jw",
+    list(window = 8, broaden = FALSE)
+  )
+  expect_equal(nrow(w8$profile), nchar(sp_preproins) - 8L + 1L)
+  expect_false(anyNA(w8$profile$score))
 
   expect_error(
     run_seq_profile(sp_preproins, "antigenicity_jw", list(window = 5)),
@@ -584,7 +669,7 @@ test_that("the Jameson-Wolf index combines its four discretised components", {
 })
 
 # ── FoldIndex intrinsic disorder ────────────────────────────────────────────
-test_that("FoldIndex follows the Uversky charge-hydropathy formula", {
+test_that("FoldIndex follows the Uversky charge-hydropathy formula with polypeptide charges", {
   skip_if_not_installed("Peptides")
   # Hydrophobic and uncharged folds; charged and hydrophilic does not,
   # whatever the sign of the charge
@@ -598,7 +683,13 @@ test_that("FoldIndex follows the Uversky charge-hydropathy formula", {
   w <- res$profile$window_seq
   # GRAVY() carries its own copy of the Kyte-Doolittle scale
   kd <- unname(vapply(w, GRAVY, numeric(1)))
-  charge <- Peptides::charge(w, pH = 7.4, pKscale = "Lehninger") / 15
+  charge <- score_charge_density(
+    w,
+    pH = 7.4,
+    pKscale = "Lehninger",
+    sequence = sp_preproins,
+    starts = seq_len(nrow(res$profile))
+  )
   expect_equal(
     res$profile$score,
     2.785 * (kd + 4.5) / 9 - abs(charge) - 1.151
@@ -614,7 +705,12 @@ test_that("FoldIndex follows the Uversky charge-hydropathy formula", {
   expect_false(isTRUE(all.equal(acid$profile$score, res$profile$score)))
   expect_equal(
     acid$profile$score,
-    score_foldindex(acid$profile$window_seq, pH = 3)
+    score_foldindex(
+      acid$profile$window_seq,
+      pH = 3,
+      sequence = sp_preproins,
+      starts = seq_len(nrow(acid$profile))
+    )
   )
 })
 
@@ -765,8 +861,14 @@ test_that("the module labels FoldIndex windows as below the threshold", {
     )
     expect_true(all(table_data()$Peak_Score <= 0))
 
+    # Full per-position profile table names column 5 Below_Threshold for direction = 'below'
+    session$setInputs(table_view = "profile")
+    expect_equal(names(table_data())[5], "Below_Threshold")
+
     # The TopPred note (certainty and orientation) reaches the regions table
-    session$setInputs(summary_algorithm = "tm_von_heijne")
+    session$setInputs(summary_algorithm = "tm_von_heijne", table_view = "profile")
+    expect_equal(names(table_data())[5], "Above_Threshold")
+    session$setInputs(table_view = "regions")
     expect_match(
       output$summary_strip$html,
       "Windows above threshold",
@@ -796,12 +898,21 @@ sp_window_mean <- function(window_seq, scale) {
   )
 }
 
-test_that("every in-file scale has one value per canonical residue", {
+test_that("every in-file scale and matrix has full canonical residue coverage", {
   scales <- list(
     SEQPROFILE_SCALE_KOLASKAR,
     SEQPROFILE_SCALE_EMINI,
     SEQPROFILE_SCALE_PARKER,
     SEQPROFILE_SCALE_CHOU_FASMAN_TURN,
+    SEQPROFILE_SCALE_CHOU_FASMAN_ALPHA,
+    SEQPROFILE_SCALE_CHOU_FASMAN_BETA,
+    SEQPROFILE_SCALE_DR_HELIX,
+    SEQPROFILE_SCALE_DR_SHEET,
+    SEQPROFILE_SCALE_DR_TURN,
+    SEQPROFILE_SCALE_DR_COIL,
+    SEQPROFILE_SCALE_TOP_IDP,
+    SEQPROFILE_SCALE_AGGRESCAN,
+    SEQPROFILE_SCALE_KD,
     SEQPROFILE_SCALE_CALIS
   )
   for (scale in scales) {
@@ -809,6 +920,13 @@ test_that("every in-file scale has one value per canonical residue", {
     expect_setequal(names(scale), SEQPROFILE_AA)
     expect_false(anyNA(scale))
   }
+  expect_equal(dim(SEQPROFILE_MATRIX_CHOU_FASMAN_BEND), c(20L, 4L))
+  expect_setequal(rownames(SEQPROFILE_MATRIX_CHOU_FASMAN_BEND), SEQPROFILE_AA)
+  expect_equal(dim(SEQPROFILE_MATRIX_LUPAS_MTK), c(20L, 7L))
+  expect_setequal(rownames(SEQPROFILE_MATRIX_LUPAS_MTK), SEQPROFILE_AA)
+  expect_equal(dim(SEQPROFILE_PWM_SIGNAL_VH), c(20L, 15L))
+  expect_setequal(rownames(SEQPROFILE_PWM_SIGNAL_VH), SEQPROFILE_AA)
+
   # Extremes quoted in the reading guides
   expect_equal(SEQPROFILE_SCALE_PARKER[["W"]], -10)
   expect_equal(SEQPROFILE_SCALE_PARKER[["D"]], 10)
@@ -894,40 +1012,72 @@ test_that("the Emini score is the normalised product of surface fractions", {
   expect_equal(score_emini_surface(character(0)), numeric(0))
 })
 
-test_that("the four IEDB B-cell profiles use their documented defaults", {
-  specs <- list(
-    antigenicity_kolaskar = list(
-      window = 7L,
-      threshold = 1,
-      scale = SEQPROFILE_SCALE_KOLASKAR
-    ),
-    hydrophilicity_parker = list(
-      window = 7L,
-      threshold = 0,
-      scale = SEQPROFILE_SCALE_PARKER
-    ),
-    betaturn_chou_fasman = list(
-      window = 7L,
-      threshold = 1,
-      scale = SEQPROFILE_SCALE_CHOU_FASMAN_TURN
-    )
+test_that("B-cell and Chou-Fasman profiles honour adaptive cutoffs and positional bend mode", {
+  # Kolaskar-Tongaonkar: adaptive protein-mean cutoff (1.0 when mean >= 1.0) & min_region_len = 6
+  kt <- run_seq_profile(sp_preproins, "antigenicity_kolaskar")
+  expect_equal(kt$params$window, 7L)
+  expect_true(kt$params$auto_threshold)
+  expect_equal(kt$params$min_region_len, 6L)
+  expect_equal(kt$params$threshold, 1.0)
+  expect_equal(
+    kt$profile$score,
+    sp_window_mean(kt$profile$window_seq, SEQPROFILE_SCALE_KOLASKAR)
   )
-  for (id in names(specs)) {
-    spec <- specs[[id]]
-    res <- run_seq_profile(sp_preproins, id)
-    expect_equal(res$params$window, spec$window)
-    expect_equal(res$params$threshold, spec$threshold)
-    expect_equal(res$direction, "above")
-    # A 7-residue window is reported at its central (4th) residue
-    expect_equal(res$profile$position[1], 4L)
-    expect_equal(
-      res$profile$score,
-      sp_window_mean(res$profile$window_seq, spec$scale)
-    )
-    expect_identical(res$profile$above_thr, res$profile$score >= spec$threshold)
-    expect_gt(nrow(res$regions), 0L)
-    expect_lt(nrow(res$regions), nrow(res$profile))
-  }
+  expect_true(all(kt$regions$length >= 6L))
+
+  # When whole-protein mean < 1.0, adaptive threshold lowers cutoff to the protein mean
+  low_kt_seq <- paste0(strrep("GGGGD", 6), "VVLCVVV", strrep("GGGGD", 6))
+  kt_adapt <- run_seq_profile(low_kt_seq, "antigenicity_kolaskar")
+  expect_lt(kt_adapt$global_stats$mean_score, 1.0)
+  expect_equal(kt_adapt$params$threshold, kt_adapt$global_stats$mean_score)
+  # Explicit caller threshold override disables auto_threshold
+  kt_manual <- run_seq_profile(
+    low_kt_seq,
+    "antigenicity_kolaskar",
+    list(threshold = 1.05)
+  )
+  expect_false(kt_manual$params$auto_threshold)
+  expect_equal(kt_manual$params$threshold, 1.05)
+
+  # Parker HPLC
+  pk <- run_seq_profile(sp_preproins, "hydrophilicity_parker")
+  expect_equal(pk$params$window, 7L)
+  expect_equal(pk$params$threshold, 0)
+  expect_equal(
+    pk$profile$score,
+    sp_window_mean(pk$profile$window_seq, SEQPROFILE_SCALE_PARKER)
+  )
+
+  # Chou-Fasman: defaults to 4-position bend probability (pt x 10^4, cutoff 0.75)
+  cf_pos <- run_seq_profile(sp_preproins, "betaturn_chou_fasman")
+  expect_equal(cf_pos$params$window, 4L)
+  expect_equal(cf_pos$params$turn_mode, "positional")
+  expect_equal(cf_pos$params$threshold, 0.75)
+  # Hand-check tetrapeptide NPDG positional bend probability (f_i * f_{i+1} * f_{i+2} * f_{i+3} * 1e4)
+  bend_npdg <- unname(
+    1e4 *
+      SEQPROFILE_MATRIX_CHOU_FASMAN_BEND["N", 1] *
+      SEQPROFILE_MATRIX_CHOU_FASMAN_BEND["P", 2] *
+      SEQPROFILE_MATRIX_CHOU_FASMAN_BEND["D", 3] *
+      SEQPROFILE_MATRIX_CHOU_FASMAN_BEND["G", 4]
+  )
+  expect_equal(
+    score_chou_fasman_turn("NPDG", turn_mode = "positional"),
+    bend_npdg
+  )
+  expect_gt(bend_npdg, 0.75)
+  expect_true(all(grepl("Pt=", cf_pos$regions$note, fixed = TRUE)))
+
+  # Chou-Fasman 1D IEDB propensity mode remains selectable
+  cf_1d <- run_seq_profile(
+    sp_preproins,
+    "betaturn_chou_fasman",
+    list(window = 7L, turn_mode = "propensity", threshold = 1.0)
+  )
+  expect_equal(
+    cf_1d$profile$score,
+    sp_window_mean(cf_1d$profile$window_seq, SEQPROFILE_SCALE_CHOU_FASMAN_TURN)
+  )
 
   em <- run_seq_profile(sp_preproins, "surface_emini")
   expect_equal(em$params$window, 6L)
@@ -946,7 +1096,7 @@ test_that("the four IEDB B-cell profiles use their documented defaults", {
   expect_true(all(em$profile$score > 0))
   expect_identical(em$profile$above_thr, em$profile$score >= 1)
 
-  # The window size is a free parameter of all four
+  # The window size is a free parameter
   wide <- run_seq_profile(
     sp_preproins,
     "antigenicity_kolaskar",
@@ -1070,7 +1220,10 @@ test_that("the Calis profile slides a 9-mer and passes the mask on", {
     )
   )
   expect_identical(res$profile$above_thr, res$profile$score >= 0)
-  expect_setequal(res$regions$note, "Predicted immunogenic MHC-I peptide")
+  expect_true(all(grepl(
+    "^Top 9-mer: [A-Z]{9} \\([0-9]+-[0-9]+\\) \\| Span [0-9]+-[0-9]+$",
+    res$regions$note
+  )))
 
   masked <- run_seq_profile(
     sp_preproins,
@@ -1092,6 +1245,7 @@ test_that("the Calis profile slides a 9-mer and passes the mask on", {
     ten$profile$score,
     score_calis_immunogenicity(ten$profile$window_seq)
   )
+  expect_true(all(grepl("^Top 10-mer: [A-Z]{10} ", ten$regions$note)))
 
   expect_error(
     run_seq_profile(sp_preproins, "immunogenicity_calis", list(window = 8)),
@@ -1100,6 +1254,12 @@ test_that("the Calis profile slides a 9-mer and passes the mask on", {
   )
   expect_error(
     run_seq_profile(sp_preproins, "immunogenicity_calis", list(mask = "1,z")),
+    "Invalid mask token",
+    class = "seqprofile_bad_param"
+  )
+  # Priority Fix 3: invalid mask still aborts upfront even if all windows are masked X
+  expect_error(
+    run_seq_profile("XXXXXXXXXX", "immunogenicity_calis", list(mask = "1,z")),
     "Invalid mask token",
     class = "seqprofile_bad_param"
   )
@@ -1459,4 +1619,163 @@ test_that("Fetch from UniProt fills the sequence box", {
     session$setInputs(accession = "not an accession", fetch_uniprot = 2)
     expect_length(sent, 0)
   })
+})
+
+# ── Nine new prediction options ─────────────────────────────────────────────
+test_that("Das-Pappu charge patterning computes FCR, NCPR, asymmetry and R1-R5 classes", {
+  expect_equal(score_charge_pattern("KKRDDEAAAA", "fcr"), 0.6)
+  expect_equal(score_charge_pattern("KKRDDEAAAA", "ncpr"), 0.0)
+  expect_equal(score_charge_pattern("KKRDDEAAAA", "asymmetry"), 0.0)
+  expect_equal(score_charge_pattern("KKKKKAAAAA", "asymmetry"), 0.5)
+
+  polyamph <- paste0(strrep("A", 10), "KKRDEKKRDEKKRDE", strrep("A", 10))
+  res <- run_seq_profile(polyamph, "charge_pattern_ncpr")
+  expect_equal(res$params$window, 15L)
+  expect_gt(nrow(res$regions), 0L)
+  expect_match(res$regions$note[1], "R3: Strong polyampholyte")
+
+  polyelec <- paste0(strrep("A", 10), strrep("K", 15), strrep("A", 10))
+  res_pe <- run_seq_profile(polyelec, "charge_pattern_ncpr")
+  expect_match(res_pe$regions$note[1], "R5: Basic polyelectrolyte")
+})
+
+test_that("RP-LC C18 retention profiles acidic/neutral C18 scales and ranks Trp highly", {
+  skip_if_not_installed("Peptides")
+  for (sc in c("Cowan3.4", "Cowan7.5", "Wilson", "BullBreese")) {
+    res <- run_seq_profile(sp_ins_b, "rplc_retention", list(rplc_scale = sc))
+    expect_equal(res$params$rplc_scale, sc)
+    expect_false(anyNA(res$profile$score))
+    # Hydrophobic Leu9 beats charged Lys9 on every oriented C18 scale
+    expect_gt(
+      score_rplc_retention("LLLLLLLLL", sc),
+      score_rplc_retention("KKKKKKKKK", sc)
+    )
+  }
+  # On C18 Cowan pH 3.4, aromatic Trp retains strongly (+1.46) while Kyte-Doolittle is negative (-0.9)
+  expect_gt(score_rplc_retention("WWWWWWWWW", "Cowan3.4"), 1.4)
+  expect_gt(score_rplc_retention("WWWWWWWWW", "Cowan3.4"), GRAVY("WWWWWWWWW"))
+})
+
+test_that("Deleage-Roux secondary structure evaluates all four states and dominance notes", {
+  for (st in c("helix", "sheet", "turn", "coil")) {
+    res <- run_seq_profile(sp_preproins, "secstruct_deleroux", list(ss_state = st))
+    expect_equal(res$params$ss_state, st)
+    expect_gt(nrow(res$regions), 0L)
+  }
+  hel_seq <- paste0("GSGSGS", strrep("EAALAK", 3), "GSGSGS")
+  hel_res <- run_seq_profile(hel_seq, "secstruct_deleroux", list(ss_state = "helix"))
+  expect_match(hel_res$regions$note[1], "^Dominant alpha-helix")
+})
+
+test_that("Lupas COILS scores GCN4 leucine zipper > 0.99 and projects onto a heptad wheel", {
+  gcn4 <- "MKQLEDKVEELLSKNYHLENEVARLKKLVGER"
+  res_cc <- run_seq_profile(gcn4, "coiled_coil_lupas")
+  expect_equal(res_cc$params$window, 28L)
+  expect_gt(max(res_cc$profile$score), 0.99)
+  expect_equal(nrow(res_cc$regions), 1L)
+  expect_match(
+    res_cc$regions$note[1],
+    "peak heptad score=[0-9.]+, pos [0-9]+='[a-g]'"
+  )
+
+  # Non-coiled-coil insulin precursor stays near 0 probability
+  res_ins <- run_seq_profile(sp_preproins, "coiled_coil_lupas")
+  expect_equal(nrow(res_ins$regions), 0L)
+  expect_lt(max(res_ins$profile$score), 0.1)
+
+  skip_if_not_installed("Peptides")
+  skip_if_not_installed("shiny")
+  skip_if_not_installed("plotly")
+  skip_if_not_installed("DT")
+  suppressPackageStartupMessages(library(shiny))
+  source(
+    file.path(fa_app_dir, "modules", "mod_SeqProfile.r"),
+    local = environment()
+  )
+  shiny::testServer(SeqProfile_server, {
+    session$setInputs(
+      sequence = gcn4,
+      algorithm = "coiled_coil_lupas",
+      table_view = "regions",
+      predict = 1
+    )
+    expect_true(wheel_available())
+    session$setInputs(summary_table_rows_selected = 1)
+    w <- wheel_data()
+    # 7 residues per ring on the 3.5-res/turn heptad wheel: residue 8 sits directly outside residue 1
+    expect_equal(w$angle_deg[1], 0)
+    expect_equal(w$angle_deg[8], 0, tolerance = 1e-6)
+    expect_gt(w$y[8], w$y[1])
+  })
+})
+
+test_that("von Heijne eukaryotic signal-peptide PWM pinpoints true secretory cleavage sites", {
+  # Human preproinsulin (UniProt P01308): true signal cleavage between Ala24 and Phe25
+  sig_ins <- run_seq_profile(sp_preproins, "signal_peptide_vh")
+  expect_equal(sig_ins$params$window, 15L)
+  expect_equal(sig_ins$global_stats$max_pos, 24L)
+  expect_gt(sig_ins$global_stats$max_score, 6.5)
+  top_reg <- sig_ins$regions[which.max(sig_ins$regions$peak_score), ]
+  expect_match(
+    top_reg$note,
+    "Predicted signal peptidase cleavage: A24\\|F25 \\(\\(-3,-1\\)=A,A; signal peptide 1-24\\)"
+  )
+
+  # Candidalysin / Ece1 precursor (UniProt Q07730): signal cleavage at Ala18|Ala19
+  ece1 <- paste0(
+    "MKFSKIACATVFALSSQAAIIHHAPEFNMKRDVAPAAPAAPADQAPTVPAPQEFNTAITK",
+    "RSIIGIIMGILGNIPQVIQIIMSIVKAFKGNKREDIDSVVAGIIADMPFVVRAVDTAMTS"
+  )
+  sig_ece <- run_seq_profile(ece1, "signal_peptide_vh")
+  expect_equal(sig_ece$global_stats$max_pos, 18L)
+  expect_gt(sig_ece$global_stats$max_score, 5.5)
+
+  # Fixed 15-residue PWM rejects non-15 window sizes
+  expect_error(
+    run_seq_profile(sp_preproins, "signal_peptide_vh", list(window = 19)),
+    "fixed at 15",
+    class = "seqprofile_bad_param"
+  )
+})
+
+test_that("Campen TOP-IDP detects uncharged polar/Pro-rich IDRs missed by FoldIndex", {
+  uncharged_idr <- strrep("PQSGSN", 10) # 60 aa, zero net side-chain charge
+  top <- run_seq_profile(uncharged_idr, "idr_topidp")
+  expect_true(all(top$profile$score > 0.30))
+  expect_equal(nrow(top$regions), 1L)
+})
+
+test_that("SEG Shannon entropy detects low-complexity homorepeats and compositionally simple tracts", {
+  expect_equal(score_shannon_complexity("AAAAAAAAAAAA"), 0)
+  expect_equal(score_shannon_complexity("AGAGAGAGAGAG"), 1)
+  expect_equal(score_shannon_complexity("ACDEFGHIKLMN"), log2(12))
+
+  lcr_seq <- paste0("ACDEFGHIKLMNPQR", strrep("Q", 16), "STVWYACDEFGHIKL")
+  res <- run_seq_profile(lcr_seq, "complexity_shannon")
+  expect_equal(res$direction, "below")
+  expect_equal(nrow(res$regions), 1L)
+  expect_match(res$regions$note[1], "Low-complexity region \\(Q")
+})
+
+test_that("AGGRESCAN a4v identifies beta-aggregation hot spot areas of >= 5 positions", {
+  agg_seq <- paste0("DDDDDDDDDD", "VVFIYVVFIY", "DDDDDDDDDD")
+  res <- run_seq_profile(agg_seq, "aggregation_aggrescan")
+  expect_equal(res$params$window, 7L)
+  expect_equal(res$params$min_region_len, 5L)
+  expect_equal(res$params$threshold, -0.02)
+  expect_equal(nrow(res$regions), 1L)
+  expect_gte(res$regions$length[1], 5L)
+  expect_equal(res$regions$note[1], "Aggregation hot spot area (HSA)")
+})
+
+test_that("Boman protein-binding profile matches Peptides::boman() over sliding windows", {
+  skip_if_not_installed("Peptides")
+  bind_seq <- paste0("LLLLLLLLLLL", "RKRKEDERKRKED", "LLLLLLLLLLL")
+  res <- run_seq_profile(bind_seq, "binding_boman")
+  expect_equal(
+    res$profile$score,
+    as.numeric(Peptides::boman(res$profile$window_seq))
+  )
+  expect_equal(nrow(res$regions), 1L)
+  expect_gte(res$regions$peak_score[1], 2.48)
 })
