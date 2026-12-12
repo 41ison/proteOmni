@@ -170,7 +170,7 @@ InstaNovo_sidebar_ui <- function(id) {
       value = -100,
       step = 0.5
     ),
-    Fasta_sidebar_ui(ns("fasta"))
+    Fasta_sidebar_ui(ns("fasta"), show_missed_cleavages = FALSE)
   )
 }
 
@@ -414,6 +414,12 @@ InstaNovo_body_ui <- function(id) {
             DT::dataTableOutput(ns("mod_diag_table"))
           )
         )
+      ),
+
+      # ── 3D Protein Viewer ─────────────────────────────────────────────────
+      tabPanel(
+        "3D Protein Viewer",
+        Protein3D_ui(ns("prot3d"), embedded = FALSE, de_novo = TRUE)
       )
     )
   )
@@ -425,7 +431,11 @@ InstaNovo_body_ui <- function(id) {
 InstaNovo_server <- function(id) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
-    fasta_digest <- Fasta_server("fasta")
+    fasta_seqs <- Fasta_server("fasta", digest = FALSE)
+    fasta_index <- reactive({
+      fs <- fasta_seqs()
+      if (is.null(fs)) NULL else build_proteome_index(fs, il_equivalent = TRUE)
+    })
 
     hide_sp <- function(s) shinyjs::hide(id = s)
 
@@ -563,9 +573,13 @@ InstaNovo_server <- function(id) {
 
     mapped_data <- reactive({
       d <- data()
-      dig <- fasta_digest()
-      if (!is.null(dig)) {
-        classes <- classify_peptides(d$stripped_sequence, dig)
+      idx <- fasta_index()
+      if (!is.null(idx)) {
+        classes <- align_peptides_to_proteome(
+          d$stripped_sequence,
+          idx,
+          il_equivalent = TRUE
+        )
         d <- left_join(d, classes, by = c("stripped_sequence" = "peptide"))
       } else {
         d$classification <- "Unmapped"
@@ -1383,5 +1397,37 @@ InstaNovo_server <- function(id) {
           digits = 3
         )
     })
+
+    # ── 3D Protein Structure & De Novo Peptide Coverage Viewer ───────────────
+    ins_3d_records <- reactive({
+      d <- tryCatch(mapped_data(), error = function(e) NULL)
+      if (is.null(d) || nrow(d) == 0L || !"stripped_sequence" %in% names(d)) {
+        return(NULL)
+      }
+      smp <- if ("filename" %in% names(d)) as.character(d$filename) else rep("All", nrow(d))
+      pids <- if ("mapped_proteins" %in% names(d)) as.character(d$mapped_proteins) else rep(NA_character_, nrow(d))
+      cls <- if ("classification" %in% names(d)) as.character(d$classification) else rep("Proteotypic", nrow(d))
+
+      dt <- data.table::data.table(
+        protein_ids = pids,
+        peptide = as.character(d$stripped_sequence),
+        classification = cls,
+        sample = smp
+      )
+      as.data.frame(dt[
+        !is.na(peptide) & nzchar(peptide),
+        .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else if (any(classification == "Shared")) "Shared" else "Unmapped"),
+        by = .(protein_ids, peptide, sample)
+      ])
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = ins_3d_records,
+      fasta_seqs_r = fasta_seqs,
+      fasta_headers_r = reactive(attr(fasta_seqs(), "fasta_headers")),
+      de_novo = TRUE,
+      embedded = FALSE
+    )
   })
 }
