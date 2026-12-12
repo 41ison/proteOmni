@@ -47,6 +47,9 @@ if (!exists("Fasta_sidebar_ui", mode = "function")) {
 # ── Ingestion settings ────────────────────────────────────────────────────────
 ## Number of text lines parsed per chunk when streaming an .mztab to parquet.
 DN_CHUNK_LINES <- 200000L
+## Cache format version (bump whenever derived columns change; v3 computes
+## geometric mean over opt_global_aa_scores / opt_ms_run[1]_aa_scores).
+DN_CACHE_VERSION <- 3L
 ## Max rows materialised for the interactive PSM table.
 DN_TABLE_MAX_ROWS <- 50000L
 ## Columns needed by the plotting code (kept narrow to limit memory use).
@@ -101,14 +104,30 @@ parse_mod_names <- function(x) {
   str_trim(str_replace_all(x, ",\\s*", "; "))
 }
 
-## Mean of the comma-separated per-residue scores in opt_global_aa_scores
+## Geometric mean of the per-residue scores in opt_global_aa_scores /
+## opt_ms_run[1]_aa_scores (consistent with the official Casanovo GUI).
 mean_aa_scores <- function(x) {
   out <- rep(NA_real_, length(x))
-  ok <- !is.na(x)
+  ok <- !is.na(x) & nzchar(trimws(x))
   if (any(ok)) {
+    cleaned <- gsub("\\[|\\]", "", x[ok])
     out[ok] <- vapply(
-      str_split(x[ok], ","),
-      function(s) mean(suppressWarnings(as.numeric(s)), na.rm = TRUE),
+      str_split(cleaned, "[,;[:space:]]+"),
+      function(s) {
+        s <- s[nzchar(s)]
+        if (!length(s)) {
+          return(NA_real_)
+        }
+        v <- suppressWarnings(as.numeric(s))
+        v <- v[is.finite(v)]
+        if (!length(v)) {
+          return(NA_real_)
+        }
+        if (any(v <= 0)) {
+          return(0)
+        }
+        exp(mean(log(v)))
+      },
       numeric(1)
     )
   }
@@ -189,6 +208,17 @@ dn_derive_psm <- function(psm, run_names, mztab_file) {
   }
   for (col in setdiff(DN_NUMERIC_COLS, names(psm))) {
     psm[[col]] <- NA_real_
+  }
+  # Support Casanovo >= 5.2 (opt_global_aa_scores), legacy Casanovo <= 5.1
+  # (opt_ms_run[1]_aa_scores), and bare aa_scores columns.
+  if (!"opt_global_aa_scores" %in% names(psm)) {
+    aa_col <- which(names(psm) == "opt_ms_run[1]_aa_scores")
+    if (!length(aa_col)) {
+      aa_col <- grep("aa_scores$", names(psm), ignore.case = TRUE)[1]
+    }
+    if (length(aa_col) && !is.na(aa_col)) {
+      psm$opt_global_aa_scores <- psm[[aa_col]]
+    }
   }
   for (col in c(
     "sequence",
@@ -284,6 +314,7 @@ mztab_to_parquet <- function(
     if (
       !is.null(man) &&
         length(parts) > 0 &&
+        identical(man$cache_version, DN_CACHE_VERSION) &&
         identical(man$source_size, src_size) &&
         isTRUE(abs(as.numeric(man$source_mtime) - as.numeric(src_mtime)) < 1)
     ) {
@@ -405,6 +436,7 @@ mztab_to_parquet <- function(
 
   saveRDS(
     list(
+      cache_version = DN_CACHE_VERSION,
       source_path = path,
       source_size = src_size,
       source_mtime = src_mtime,
@@ -511,7 +543,7 @@ deNovo_sidebar_ui <- function(id) {
     ),
     sliderInput(
       ns("aa_score_filter"),
-      "Min mean AA score",
+      "Min geometric mean AA score",
       min = 0,
       max = 1,
       value = 0,
@@ -555,11 +587,11 @@ deNovo_sidebar_ui <- function(id) {
       "Select Graphic",
       choices = c(
         "Score distribution" = "plot_score",
-        "Mean AA-score distribution" = "plot_aa_score",
+        "Geometric mean AA-score distribution" = "plot_aa_score",
         "Peptide length distribution" = "plot_length",
         "Charge state distribution" = "plot_charge",
         "m/z error (exp − calc)" = "plot_mz_error",
-        "Score vs mean AA score" = "plot_score_vs_aa",
+        "Score vs geometric mean AA score" = "plot_score_vs_aa",
         "Number of retained PSMs vs. score threshold" = "plot_elbow",
         "Retention time vs. m/z error" = "plot_rt_mz_error",
         "Retention time vs. PSM count" = "plot_rt_density",
@@ -990,7 +1022,7 @@ deNovo_server <- function(id) {
           pct,
           "%)  |  score ≥ ",
           input$score_filter,
-          "  |  mean AA score ≥ ",
+          "  |  geom. mean AA score ≥ ",
           input$aa_score_filter
         ),
         icon = icon("filter"),
@@ -1078,8 +1110,21 @@ deNovo_server <- function(id) {
     })
 
     plot_aa_score_obj <- reactive({
-      d <- data()
-      req(nrow(d) > 0)
+      d <- data() |> dplyr::filter(is.finite(aa_score_mean))
+      if (nrow(d) == 0) {
+        return(
+          ggplot() +
+            annotate(
+              "text",
+              x = 0.5,
+              y = 0.5,
+              label = "Per-residue AA scores not available",
+              color = "gray40",
+              size = 5
+            ) +
+            theme_void()
+        )
+      }
       med_aa <- round(median(d$aa_score_mean, na.rm = TRUE), 3)
       q10 <- round(quantile(d$aa_score_mean, 0.10, na.rm = TRUE), 3)
       interp <- dplyr::case_when(
@@ -1118,12 +1163,12 @@ deNovo_server <- function(id) {
           fontface = "bold"
         ) +
         labs(
-          title = "Mean per-residue AA score",
-          x = "Mean AA score (per PSM)",
+          title = "Geometric mean per-residue AA score",
+          x = "Geometric mean AA score (per PSM)",
           y = "Count",
           caption = paste0(
             "Each PSM receives one score per predicted amino acid (opt_global_aa_scores); ",
-            "this plot shows the mean across residues in each peptide.\n",
+            "this plot shows the geometric mean across residues in each peptide.\n",
             "Interpretation: scores near 1 = high model confidence; scores near 0 = uncertain prediction.\n",
             "Median = ",
             med_aa,
@@ -1213,8 +1258,21 @@ deNovo_server <- function(id) {
     })
 
     plot_score_vs_aa_obj <- reactive({
-      d <- data()
-      req(nrow(d) > 0)
+      d <- data() |> dplyr::filter(is.finite(score), is.finite(aa_score_mean))
+      if (nrow(d) == 0) {
+        return(
+          ggplot() +
+            annotate(
+              "text",
+              x = 0.5,
+              y = 0.5,
+              label = "Per-residue AA scores not available",
+              color = "gray40",
+              size = 5
+            ) +
+            theme_void()
+        )
+      }
       ggplot(d, aes(x = score, y = aa_score_mean)) +
         ggpointdensity::geom_pointdensity(size = 0.4, alpha = 0.6) +
         viridis::scale_color_viridis(option = "plasma", name = "Density") +
@@ -1226,9 +1284,9 @@ deNovo_server <- function(id) {
           linewidth = 0.8
         ) +
         labs(
-          title = "Casanovo score vs mean AA score",
+          title = "Casanovo score vs geometric mean AA score",
           x = "Casanovo score",
-          y = "Mean per-residue AA score"
+          y = "Geometric mean per-residue AA score"
         ) +
         facet_wrap(~filename, ncol = 3) +
         theme_dn() +
@@ -1950,15 +2008,28 @@ deNovo_server <- function(id) {
           })
           incProgress(1 / 18)
           save_p("02_aa_score.png", function() {
-            ggplot(d, aes(x = aa_score_mean)) +
+            td <- d |> dplyr::filter(is.finite(aa_score_mean))
+            if (nrow(td) == 0) {
+              return(
+                ggplot() +
+                  annotate(
+                    "text",
+                    x = 0.5,
+                    y = 0.5,
+                    label = "Per-residue AA scores not available"
+                  ) +
+                  theme_void()
+              )
+            }
+            ggplot(td, aes(x = aa_score_mean)) +
               geom_histogram(
                 bins = 60,
                 fill = input$plot_color,
                 color = "black"
               ) +
               labs(
-                title = "Mean AA-score distribution",
-                x = "Mean AA score",
+                title = "Geometric mean AA-score distribution",
+                x = "Geometric mean AA score",
                 y = "Count"
               ) +
               facet_wrap(~filename, ncol = 3) +
@@ -2015,13 +2086,26 @@ deNovo_server <- function(id) {
           })
           incProgress(1 / 18)
           save_p("06_score_vs_aa.png", function() {
-            ggplot(d, aes(x = score, y = aa_score_mean)) +
+            td <- d |> dplyr::filter(is.finite(score), is.finite(aa_score_mean))
+            if (nrow(td) == 0) {
+              return(
+                ggplot() +
+                  annotate(
+                    "text",
+                    x = 0.5,
+                    y = 0.5,
+                    label = "Per-residue AA scores not available"
+                  ) +
+                  theme_void()
+              )
+            }
+            ggplot(td, aes(x = score, y = aa_score_mean)) +
               ggpointdensity::geom_pointdensity(size = 0.4, alpha = 0.6) +
               viridis::scale_color_viridis(option = "plasma") +
               labs(
-                title = "Score vs mean AA score",
+                title = "Score vs geometric mean AA score",
                 x = "Score",
-                y = "Mean AA score"
+                y = "Geometric mean AA score"
               ) +
               facet_wrap(~filename, ncol = 3) +
               theme_dn() +
