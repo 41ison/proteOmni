@@ -164,7 +164,7 @@ compute_protein_abundance <- function(
 # REUSABLE MODULE-SCOPED FASTA MAPPING SUBMODULE (used by InstaNovo & EncyclopeDIA)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-Fasta_sidebar_ui <- function(id) {
+Fasta_sidebar_ui <- function(id, show_missed_cleavages = TRUE) {
   ns <- NS(id)
   tagList(
     tags$hr(style = "border-color:#2d3741;margin:6px 0;"),
@@ -178,21 +178,23 @@ Fasta_sidebar_ui <- function(id) {
       fileInput(
         ns("fasta_file"),
         "Protein FASTA File",
-        accept = c(".fasta", ".fa", ".faa"),
+        accept = c(".fasta", ".fa", ".faa", ".fas"),
         placeholder = "proteome.fasta"
       ),
-      numericInput(
-        ns("missed_cleavages"),
-        "Max missed cleavages",
-        value = 2,
-        min = 0,
-        max = 5
-      )
+      if (isTRUE(show_missed_cleavages)) {
+        numericInput(
+          ns("missed_cleavages"),
+          "Max missed cleavages",
+          value = 2,
+          min = 0,
+          max = 5
+        )
+      }
     )
   )
 }
 
-Fasta_server <- function(id) {
+Fasta_server <- function(id, digest = TRUE) {
   moduleServer(id, function(input, output, session) {
     notif_id <- session$ns("fasta_notif")
     reactive({
@@ -201,9 +203,15 @@ Fasta_server <- function(id) {
       }
 
       showNotification(
-        "Reading and digesting FASTA...",
+        if (isTRUE(digest)) "Reading and digesting FASTA..." else "Reading FASTA...",
         id = notif_id,
         duration = NULL
+      )
+      on.exit(removeNotification(notif_id), add = TRUE)
+
+      raw_lines <- tryCatch(
+        readLines(input$fasta_file$datapath, warn = FALSE),
+        error = function(e) NULL
       )
       seqs <- tryCatch(
         read_fasta_custom(input$fasta_file$datapath),
@@ -213,8 +221,19 @@ Fasta_server <- function(id) {
         }
       )
       if (is.null(seqs)) {
-        removeNotification(notif_id)
         return(NULL)
+      }
+      raw_headers <- if (!is.null(raw_lines)) {
+        sub("^>", "", grep("^>", raw_lines, value = TRUE))
+      } else {
+        names(seqs)
+      }
+      seqs_norm <- vapply(seqs, fasta_seq_normalize, character(1), USE.NAMES = TRUE)
+
+      if (!isTRUE(digest)) {
+        attr(seqs_norm, "fasta_seqs") <- seqs_norm
+        attr(seqs_norm, "fasta_headers") <- raw_headers
+        return(seqs_norm)
       }
 
       mc <- suppressWarnings(as.integer(
@@ -223,8 +242,9 @@ Fasta_server <- function(id) {
       if (is.na(mc) || mc < 0L) {
         mc <- 2L
       }
-      df <- in_silico_digest(seqs, max_missed = mc)
-      removeNotification(notif_id)
+      df <- in_silico_digest(seqs_norm, max_missed = mc)
+      attr(df, "fasta_seqs") <- seqs_norm
+      attr(df, "fasta_headers") <- raw_headers
       df
     })
   })
@@ -524,13 +544,22 @@ protein_ids_contain <- function(ids, target) {
 
 # 1-based start positions of every non-overlapping occurrence of `pep`, so
 # peptides in repeat regions are covered wherever they occur, not only once.
-peptide_starts <- function(pep, prot_seq) {
-  if (length(pep) != 1 || is.na(pep) || nchar(pep) == 0) {
+# When `il_equivalent = TRUE`, Isoleucine (I) and Leucine (L) match equivalently
+# (for mass-isobaric de novo sequencing outputs such as Casanovo and InstaNovo).
+peptide_starts <- function(pep, prot_seq, il_equivalent = FALSE) {
+  if (length(pep) != 1 || is.na(pep) || nchar(pep) == 0 ||
+      length(prot_seq) != 1 || is.na(prot_seq) || nchar(prot_seq) == 0) {
     return(integer(0))
   }
+  p <- toupper(pep)
+  s <- toupper(prot_seq)
+  if (isTRUE(il_equivalent)) {
+    p <- chartr("I", "L", p)
+    s <- chartr("I", "L", s)
+  }
   hits <- as.integer(gregexpr(
-    toupper(pep),
-    toupper(prot_seq),
+    p,
+    s,
     fixed = TRUE
   )[[1]])
   hits[hits > 0L]
@@ -540,7 +569,7 @@ peptide_starts <- function(pep, prot_seq) {
 # protein sequence. `counts` weights each peptide (e.g. PSM counts); NULL
 # weights every peptide equally. Returns the number of peptides that did not
 # map anywhere in the sequence.
-protein_coverage <- function(prot_seq, peptides, counts = NULL) {
+protein_coverage <- function(prot_seq, peptides, counts = NULL, il_equivalent = FALSE) {
   pl <- nchar(prot_seq)
   depth <- numeric(pl)
   mask <- rep(FALSE, pl)
@@ -549,14 +578,27 @@ protein_coverage <- function(prot_seq, peptides, counts = NULL) {
   }
   counts <- ifelse(is.na(counts), 1, counts)
   n_unmapped <- 0L
+  s_target <- if (isTRUE(il_equivalent)) chartr("I", "L", toupper(prot_seq)) else toupper(prot_seq)
   for (i in seq_along(peptides)) {
-    starts <- peptide_starts(peptides[i], prot_seq)
+    pep_i <- peptides[i]
+    if (is.na(pep_i) || nchar(pep_i) == 0L) {
+      n_unmapped <- n_unmapped + 1L
+      next
+    }
+    p_match <- if (isTRUE(il_equivalent)) chartr("I", "L", toupper(pep_i)) else toupper(pep_i)
+    starts <- if (pl == 0L) {
+      integer(0)
+    } else {
+      h <- as.integer(gregexpr(p_match, s_target, fixed = TRUE)[[1]])
+      h[h > 0L]
+    }
     if (length(starts) == 0) {
       n_unmapped <- n_unmapped + 1L
       next
     }
+    plen <- nchar(pep_i)
     for (s in starts) {
-      e <- s + nchar(peptides[i]) - 1L
+      e <- s + plen - 1L
       if (e > pl) {
         next
       }
@@ -3636,7 +3678,11 @@ fetch_uniprot_fasta <- function(accession, timeout = 15) {
   }
   url <- sprintf("https://rest.uniprot.org/uniprotkb/%s.fasta", acc)
   resp <- tryCatch(
-    httr::GET(url, httr::timeout(timeout)),
+    httr::GET(
+      url,
+      httr::user_agent("proteOmni/1.0 (R Shiny Proteomics Dashboard)"),
+      httr::timeout(timeout)
+    ),
     error = function(e) e
   )
   if (inherits(resp, "error")) {
@@ -5261,4 +5307,2605 @@ build_targeted_transition_list <- function(
   out_df <- do.call(rbind, rows)
   rownames(out_df) <- NULL
   out_df
+}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 3D PROTEIN STRUCTURE VIEWER, PEPTIDE COVERAGE & FAST PROTEOME ALIGNMENT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Fast ASCII -> 1..20 amino-acid lookup table (base 21 rolling k-mer hash).
+.PROTEOMNI_AA20_LUT <- local({
+  lut <- rep(NA_integer_, 256L)
+  aas <- utf8ToInt("ACDEFGHIKLMNPQRSTVWY")
+  lut[aas] <- seq_along(aas)
+  lut
+})
+
+# Standard and common modified 3-letter PDB/mmCIF residue codes -> 1-letter AA.
+.PROTEOMNI_AA3_TO_1 <- c(
+  ALA = "A", ARG = "R", ASN = "N", ASP = "D", CYS = "C",
+  GLN = "Q", GLU = "E", GLY = "G", HIS = "H", ILE = "I",
+  LEU = "L", LYS = "K", MET = "M", PHE = "F", PRO = "P",
+  SER = "S", THR = "T", TRP = "W", TYR = "Y", VAL = "V",
+  MSE = "M", SEC = "C", SEP = "S", TPO = "T", PTR = "Y",
+  CSO = "C", CME = "C", MLY = "K", M3L = "K", HYP = "P",
+  PCA = "E"
+)
+
+# Normalize any FASTA representation (named character vector, seqinr::read.fasta
+# list, Biostrings::AAStringSet, or path) to a named uppercase character vector.
+normalize_fasta_seq_map <- function(fasta_seqs) {
+  if (is.null(fasta_seqs)) {
+    return(character(0))
+  }
+  if (is.character(fasta_seqs) && length(fasta_seqs) == 1L &&
+      is.null(names(fasta_seqs)) && file.exists(fasta_seqs)) {
+    fasta_seqs <- read_fasta_custom(fasta_seqs)
+  }
+  if (length(fasta_seqs) == 0L) {
+    return(character(0))
+  }
+  raw_names <- names(fasta_seqs)
+  if (inherits(fasta_seqs, "AAStringSet")) {
+    seqs <- toupper(gsub("[[:space:]]", "", as.character(fasta_seqs)))
+  } else if (is.list(fasta_seqs)) {
+    seqs <- vapply(
+      fasta_seqs,
+      function(x) {
+        if (length(x) > 1L) fasta_seq_normalize(paste(x, collapse = ""))
+        else fasta_seq_normalize(x)
+      },
+      character(1),
+      USE.NAMES = FALSE
+    )
+  } else {
+    seqs <- vapply(fasta_seqs, fasta_seq_normalize, character(1), USE.NAMES = FALSE)
+  }
+  if (is.null(raw_names)) {
+    raw_names <- paste0("prot_", seq_along(seqs))
+  }
+  names(seqs) <- raw_names
+  seqs
+}
+
+#' Build a pre-encoded k-mer index over a proteome FASTA for fast multi-peptide
+#' substring alignment (with optional I/L mass-isobaric equivalence).
+#'
+#' @param fasta_seqs Named character vector, list, AAStringSet, or FASTA path.
+#' @param il_equivalent Logical. When TRUE, I and L are normalized to L in the
+#'   search index (for de novo sequencing engines such as Casanovo/InstaNovo).
+#' @param k Integer seed length in [1, 5]. Default 5L.
+#' @return An object of class `proteomni_proteome_index`.
+build_proteome_index <- function(fasta_seqs, il_equivalent = TRUE, k = 5L) {
+  k <- as.integer(max(1L, min(5L, k)))
+  seqs <- normalize_fasta_seq_map(fasta_seqs)
+  if (length(seqs) == 0L) {
+    return(structure(
+      list(
+        empty = TRUE,
+        k = k,
+        il_equivalent = isTRUE(il_equivalent),
+        sequences = character(0)
+      ),
+      class = "proteomni_proteome_index"
+    ))
+  }
+
+  # Use clean accession IDs so mapped_proteins matches read_fasta_custom() IDs.
+  prot_ids <- vapply(
+    strsplit(sub("\\s.*$", "", trimws(sub("^>", "", names(seqs)))), "|", fixed = TRUE),
+    function(x) {
+      if (length(x) >= 2L && grepl("(^|_)(sp|tr)$", x[1L])) x[2L] else x[1L]
+    },
+    character(1),
+    USE.NAMES = FALSE
+  )
+  names(seqs) <- prot_ids
+
+  keep <- !is.na(seqs) & nchar(seqs) >= k
+  if (!any(keep)) {
+    return(structure(
+      list(
+        empty = TRUE,
+        k = k,
+        il_equivalent = isTRUE(il_equivalent),
+        sequences = seqs
+      ),
+      class = "proteomni_proteome_index"
+    ))
+  }
+
+  p_ids <- prot_ids[keep]
+  p_seqs <- unname(seqs[keep])
+  p_match <- if (isTRUE(il_equivalent)) chartr("I", "L", p_seqs) else p_seqs
+
+  concat_str <- paste(p_match, collapse = "|")
+  N <- nchar(concat_str)
+  p_lens <- nchar(p_match)
+  prot_ends <- cumsum(p_lens + 1L) - 1L
+  prot_starts <- prot_ends - p_lens + 1L
+
+  raw_bytes <- utf8ToInt(concat_str)
+  raw_bytes[raw_bytes < 1L | raw_bytes > 255L] <- 256L
+  t_codes <- .PROTEOMNI_AA20_LUT[raw_bytes]
+
+  n_win <- N - k + 1L
+  h_target <- t_codes[seq_len(n_win)]
+  if (k >= 2L) {
+    for (j in 2L:k) {
+      h_target <- h_target * 21L + t_codes[j:(n_win + j - 1L)]
+    }
+  }
+
+  structure(
+    list(
+      empty = FALSE,
+      k = k,
+      il_equivalent = isTRUE(il_equivalent),
+      sequences = seqs,
+      prot_ids = p_ids,
+      prot_starts = prot_starts,
+      prot_ends = prot_ends,
+      concat_str = concat_str,
+      h_target = h_target
+    ),
+    class = "proteomni_proteome_index"
+  )
+}
+
+#' Align arbitrary peptides (tryptic, semi-tryptic, or non-specific) against a
+#' reference proteome FASTA using a vectorized rolling k-mer index.
+#'
+#' Returns the exact same schema as `classify_peptides()` (`peptide`,
+#' `mapped_proteins`, `n_proteins`, `classification`).
+align_peptides_to_proteome <- function(
+  detected_peptides,
+  fasta_seqs,
+  il_equivalent = TRUE,
+  min_len = 5L
+) {
+  min_len <- as.integer(max(1L, min_len))
+  u_raw <- unique(as.character(detected_peptides))
+  empty_out <- function() {
+    data.frame(
+      peptide = u_raw,
+      mapped_proteins = rep(NA_character_, length(u_raw)),
+      n_proteins = rep(NA_integer_, length(u_raw)),
+      classification = rep("Unmapped", length(u_raw)),
+      stringsAsFactors = FALSE
+    )
+  }
+  if (length(u_raw) == 0L || is.null(fasta_seqs)) {
+    return(empty_out())
+  }
+
+  u_clean <- toupper(trimws(u_raw))
+  u_match <- if (isTRUE(il_equivalent)) chartr("I", "L", u_clean) else u_clean
+  q_lens <- nchar(u_match)
+  ok_q <- !is.na(u_raw) &
+    q_lens >= min_len &
+    grepl("^[ACDEFGHIKLMNPQRSTVWY]+$", u_match)
+  if (!any(ok_q)) {
+    return(empty_out())
+  }
+
+  needed_k <- max(1L, min(5L, min(q_lens[ok_q])))
+  idx <- if (inherits(fasta_seqs, "proteomni_proteome_index") &&
+             identical(fasta_seqs$il_equivalent, isTRUE(il_equivalent)) &&
+             fasta_seqs$k <= needed_k) {
+    fasta_seqs
+  } else {
+    raw_s <- if (inherits(fasta_seqs, "proteomni_proteome_index")) {
+      fasta_seqs$sequences
+    } else {
+      fasta_seqs
+    }
+    build_proteome_index(raw_s, il_equivalent = il_equivalent, k = needed_k)
+  }
+
+  if (isTRUE(idx$empty)) {
+    return(empty_out())
+  }
+
+  k <- idx$k
+  q_sub <- u_match[ok_q]
+  q_sub_len <- q_lens[ok_q]
+  q_pref <- substr(q_sub, 1L, k)
+  q_bytes <- utf8ToInt(paste0(q_pref, collapse = ""))
+  q_mat <- matrix(.PROTEOMNI_AA20_LUT[q_bytes], nrow = k)
+  h_query <- q_mat[1L, ]
+  if (k >= 2L) {
+    for (j in 2L:k) {
+      h_query <- h_query * 21L + q_mat[j, ]
+    }
+  }
+
+  hit_pos <- which(!is.na(idx$h_target) & (idx$h_target %in% unique(h_query)))
+  if (length(hit_pos) == 0L) {
+    return(empty_out())
+  }
+
+  dt_t <- data.table::data.table(
+    h = idx$h_target[hit_pos],
+    pos = hit_pos,
+    key = "h"
+  )
+  dt_q <- data.table::data.table(
+    h = h_query,
+    q_idx = seq_along(q_sub),
+    q_len = q_sub_len,
+    key = "h"
+  )
+  cand <- dt_t[dt_q, nomatch = 0L, allow.cartesian = TRUE]
+  if (nrow(cand) == 0L) {
+    return(empty_out())
+  }
+
+  p_idx <- findInterval(cand$pos, idx$prot_starts)
+  in_bounds <- (cand$pos + cand$q_len - 1L) <= idx$prot_ends[p_idx]
+  if (!any(in_bounds)) {
+    return(empty_out())
+  }
+  cand <- cand[in_bounds]
+  p_idx <- p_idx[in_bounds]
+
+  verified <- rep(TRUE, nrow(cand))
+  need_tail <- which(cand$q_len > k)
+  if (length(need_tail) > 0L) {
+    chunk_sz <- 200000L
+    n_need <- length(need_tail)
+    for (s_i in seq(1L, n_need, by = chunk_sz)) {
+      sub_ix <- need_tail[s_i:min(s_i + chunk_sz - 1L, n_need)]
+      c_pos <- cand$pos[sub_ix]
+      c_len <- cand$q_len[sub_ix]
+      c_qi <- cand$q_idx[sub_ix]
+      t_tail <- substring(idx$concat_str, c_pos + k, c_pos + c_len - 1L)
+      q_tail <- substr(q_sub[c_qi], k + 1L, c_len)
+      verified[sub_ix] <- (t_tail == q_tail)
+    }
+  }
+
+  if (!any(verified)) {
+    return(empty_out())
+  }
+
+  pairs <- unique(data.table::data.table(
+    q_idx = cand$q_idx[verified],
+    prot_id = idx$prot_ids[p_idx[verified]]
+  ))
+  agg <- pairs[,
+    .(
+      mapped_proteins = paste(prot_id, collapse = ";"),
+      n_proteins = .N
+    ),
+    by = q_idx
+  ]
+
+  out <- empty_out()
+  ok_indices <- which(ok_q)
+  dest_rows <- ok_indices[agg$q_idx]
+  out$mapped_proteins[dest_rows] <- agg$mapped_proteins
+  out$n_proteins[dest_rows] <- as.integer(agg$n_proteins)
+  out$classification[dest_rows] <- ifelse(
+    agg$n_proteins == 1L,
+    "Proteotypic",
+    "Shared"
+  )
+  out
+}
+
+# Fast deduplicated check for whether ';'/|'-delimited protein ID fields contain
+# any token in `targets`.
+protein_ids_contain_any <- function(ids, targets) {
+  targets <- unique(trimws(as.character(targets)))
+  targets <- targets[!is.na(targets) & nzchar(targets)]
+  n <- length(ids)
+  if (n == 0L || length(targets) == 0L) {
+    return(rep(FALSE, n))
+  }
+  u_ids <- unique(ids)
+  targets_lo <- tolower(targets)
+  u_hits <- vapply(
+    u_ids,
+    function(x) {
+      if (is.na(x) || !nzchar(x)) {
+        return(FALSE)
+      }
+      toks <- unlist(strsplit(as.character(x), ";", fixed = TRUE))
+      toks_full <- trimws(toks)
+      toks_pipe <- trimws(unlist(strsplit(toks_full, "|", fixed = TRUE)))
+      all_toks <- c(toks_full, toks_pipe)
+      any(targets %in% all_toks) || any(targets_lo %in% tolower(all_toks))
+    },
+    logical(1),
+    USE.NAMES = FALSE
+  )
+  u_hits[match(ids, u_ids)]
+}
+
+# Extract clean protein accession/ID tokens from a ';'-delimited search engine
+# protein column, ranked by how many distinct peptides map to each protein.
+extract_selectable_proteins <- function(protein_ids, peptides = NULL) {
+  if (is.null(protein_ids) || length(protein_ids) == 0L) {
+    return(character(0))
+  }
+  valid <- !is.na(protein_ids) & nzchar(trimws(protein_ids))
+  if (!any(valid)) {
+    return(character(0))
+  }
+  pids <- as.character(protein_ids[valid])
+  peps <- if (!is.null(peptides) && length(peptides) == length(protein_ids)) {
+    as.character(peptides[valid])
+  } else {
+    as.character(seq_along(pids))
+  }
+
+  # Deduplicate (protein_ids, peptide) pairs first for speed on large PSM tables
+  dt <- unique(data.table::data.table(pids = pids, pep = peps))
+  split_groups <- strsplit(dt$pids, ";", fixed = TRUE)
+  lens <- lengths(split_groups)
+  raw_toks <- trimws(unlist(split_groups, use.names = FALSE))
+  rep_peps <- rep(dt$pep, lens)
+
+  # Normalize sp|ACC|NAME or contam_sp|ACC|NAME -> ACC
+  u_toks <- unique(raw_toks)
+  clean_map <- vapply(
+    strsplit(u_toks, "|", fixed = TRUE),
+    function(x) {
+      if (length(x) >= 2L && grepl("(^|_)(sp|tr)$", x[1L])) x[2L] else x[1L]
+    },
+    character(1),
+    USE.NAMES = FALSE
+  )
+  clean_toks <- clean_map[match(raw_toks, u_toks)]
+  keep <- !is.na(clean_toks) & nzchar(clean_toks)
+  if (!any(keep)) {
+    return(character(0))
+  }
+
+  counts_dt <- unique(data.table::data.table(
+    prot = clean_toks[keep],
+    pep = rep_peps[keep]
+  ))[, .(n_pep = .N), by = prot]
+  data.table::setorder(counts_dt, -n_pep, prot)
+
+  vals <- counts_dt$prot
+  names(vals) <- sprintf("%s (%d peptide%s)", vals, counts_dt$n_pep, ifelse(counts_dt$n_pep == 1L, "", "s"))
+  vals
+}
+
+#' Extract the first valid UniProtKB accession from a header or protein-group
+#' string (e.g. "sp|P04075|ALDOA_HUMAN;..." -> "P04075"), or NA_character_.
+extract_uniprot_accession <- function(id_str) {
+  if (is.null(id_str) || length(id_str) == 0L || is.na(id_str[1L])) {
+    return(NA_character_)
+  }
+  s <- trimws(as.character(id_str[1L]))
+  if (!nzchar(s)) {
+    return(NA_character_)
+  }
+  # Split on ';', whitespace, and '|'
+  parts <- unlist(strsplit(s, "[;|[:space:]]+"))
+  parts <- toupper(trimws(parts))
+  parts <- parts[nzchar(parts)]
+  hits <- parts[grepl(SEQPROFILE_UNIPROT_ACCESSION, parts)]
+  if (length(hits) > 0L) hits[1L] else NA_character_
+}
+
+#' Resolve an arbitrary search-engine protein identifier (UniProt accession,
+#' FASTA header ID, or UniProt entry name like "ALDOA_HUMAN") to a UniProtKB
+#' accession.
+resolve_uniprot_accession <- function(
+  target_id,
+  fasta_headers = NULL,
+  id_lookup = NULL,
+  allow_remote = TRUE,
+  timeout = 10
+) {
+  if (is.null(target_id) || length(target_id) == 0L || is.na(target_id[1L])) {
+    return(NA_character_)
+  }
+  tid <- trimws(as.character(target_id[1L]))
+  if (!nzchar(tid)) {
+    return(NA_character_)
+  }
+
+  # 1. Direct extraction from target_id
+  acc <- extract_uniprot_accession(tid)
+  if (!is.na(acc)) {
+    return(acc)
+  }
+
+  # 2. Explicit module lookup map (e.g. FragPipe entry_name -> protein_id)
+  if (!is.null(id_lookup) && length(id_lookup) > 0L && !is.null(names(id_lookup))) {
+    m <- match(tolower(tid), tolower(names(id_lookup)))
+    if (!is.na(m)) {
+      acc <- extract_uniprot_accession(id_lookup[[m]])
+      if (!is.na(acc)) {
+        return(acc)
+      }
+    }
+  }
+
+  # 3. Match against FASTA headers
+  if (!is.null(fasta_headers) && length(fasta_headers) > 0L) {
+    h_idx <- fasta_index_exact(tid, fasta_headers)
+    if (!is.na(h_idx)) {
+      acc <- extract_uniprot_accession(fasta_headers[h_idx])
+      if (!is.na(acc)) {
+        return(acc)
+      }
+    }
+  }
+
+  # 4. Remote UniProt entry-name lookup (e.g. "ALDOA_HUMAN")
+  if (isTRUE(allow_remote) &&
+      grepl("^[A-Za-z0-9]{1,12}_[A-Za-z0-9]{1,12}$", tid) &&
+      requireNamespace("httr", quietly = TRUE) &&
+      requireNamespace("jsonlite", quietly = TRUE)) {
+    url <- sprintf(
+      "https://rest.uniprot.org/uniprotkb/search?query=id:%s&fields=accession&format=json&size=1",
+      utils::URLencode(toupper(tid), reserved = TRUE)
+    )
+    resp <- tryCatch(
+      httr::GET(
+        url,
+        httr::user_agent("proteOmni/1.0 (R Shiny Proteomics Dashboard)"),
+        httr::timeout(timeout)
+      ),
+      error = function(e) NULL
+    )
+    if (!is.null(resp) && httr::status_code(resp) == 200L) {
+      txt <- httr::content(resp, as = "text", encoding = "UTF-8")
+      js <- tryCatch(jsonlite::fromJSON(txt, simplifyDataFrame = TRUE), error = function(e) NULL)
+      if (!is.null(js$results) && length(js$results) > 0L &&
+          "primaryAccession" %in% names(js$results)) {
+        cand <- extract_uniprot_accession(js$results$primaryAccession[1L])
+        if (!is.na(cand)) {
+          return(cand)
+        }
+      }
+    }
+  }
+
+  NA_character_
+}
+
+# Session-scoped cache directory for downloaded/uploaded 3D structure files.
+proteomni_structure_cache_dir <- function() {
+  d <- file.path(tempdir(), "proteomni_3d_structures")
+  if (!dir.exists(d)) {
+    dir.create(d, recursive = TRUE, showWarnings = FALSE)
+  }
+  d
+}
+
+# Parse CA backbone residues from PDB text lines (first NMR model, primary altLoc).
+parse_pdb_residues <- function(lines) {
+  empty <- data.frame(
+    chain = character(0),
+    resno = integer(0),
+    aa = character(0),
+    bfactor = numeric(0),
+    stringsAsFactors = FALSE
+  )
+  if (length(lines) == 0L) {
+    return(empty)
+  }
+  endmdl <- grep("^ENDMDL", lines)
+  if (length(endmdl) > 0L) {
+    lines <- lines[seq_len(endmdl[1L] - 1L)]
+  }
+  atom_lines <- lines[grepl("^(ATOM  |HETATM)", lines)]
+  if (length(atom_lines) == 0L) {
+    return(empty)
+  }
+  atom_name <- trimws(substr(atom_lines, 13L, 16L))
+  alt_loc <- substr(atom_lines, 17L, 17L)
+  ins_code <- substr(atom_lines, 27L, 27L)
+  keep_ca <- atom_name == "CA" &
+    alt_loc %in% c(" ", "A", "1", "") &
+    ins_code %in% c(" ", "")
+  if (!any(keep_ca)) {
+    return(empty)
+  }
+  ca_lines <- atom_lines[keep_ca]
+  res3 <- toupper(trimws(substr(ca_lines, 18L, 20L)))
+  aa <- unname(.PROTEOMNI_AA3_TO_1[res3])
+  chain <- trimws(substr(ca_lines, 22L, 22L))
+  chain[!nzchar(chain)] <- "A"
+  resno <- suppressWarnings(as.integer(trimws(substr(ca_lines, 23L, 26L))))
+  bfac <- suppressWarnings(as.numeric(trimws(substr(ca_lines, 61L, 66L))))
+
+  ok <- !is.na(aa) & !is.na(resno)
+  if (!any(ok)) {
+    return(empty)
+  }
+  df <- data.frame(
+    chain = chain[ok],
+    resno = resno[ok],
+    aa = aa[ok],
+    bfactor = bfac[ok],
+    stringsAsFactors = FALSE
+  )
+  df[!duplicated(paste0(df$chain, ":", df$resno)), , drop = FALSE]
+}
+
+# Parse CA backbone residues from mmCIF (.cif / .mmcif) text lines, matching
+# NGL.js chain (auth_asym_id -> label_asym_id) and residue (auth_seq_id ->
+# label_seq_id) numbering conventions.
+parse_cif_residues <- function(lines) {
+  empty <- data.frame(
+    chain = character(0),
+    resno = integer(0),
+    aa = character(0),
+    bfactor = numeric(0),
+    stringsAsFactors = FALSE
+  )
+  if (length(lines) == 0L) {
+    return(empty)
+  }
+  trimmed <- trimws(lines)
+  hdr_idx <- grep("^_atom_site\\.[A-Za-z0-9_]+(\\s|$)", trimmed)
+  if (length(hdr_idx) == 0L) {
+    return(empty)
+  }
+  # Keep the first contiguous _atom_site.* loop header block
+  breaks <- which(diff(hdr_idx) > 1L)
+  if (length(breaks) > 0L) {
+    hdr_idx <- hdr_idx[seq_len(breaks[1L])]
+  }
+  col_names <- sub("^_atom_site\\.([A-Za-z0-9_]+).*$", "\\1", trimmed[hdr_idx])
+  n_cols <- length(col_names)
+
+  start_data <- max(hdr_idx) + 1L
+  if (start_data > length(trimmed)) {
+    return(empty)
+  }
+  tail_lines <- trimmed[start_data:length(trimmed)]
+  stop_rel <- which(
+    !nzchar(tail_lines) |
+      startsWith(tail_lines, "#") |
+      startsWith(tail_lines, "loop_") |
+      startsWith(tail_lines, "_") |
+      startsWith(tail_lines, "data_")
+  )
+  data_end <- if (length(stop_rel) > 0L) stop_rel[1L] - 1L else length(tail_lines)
+  if (data_end < 1L) {
+    return(empty)
+  }
+  data_lines <- tail_lines[seq_len(data_end)]
+
+  # Pre-filter to lines containing CA token before regex tokenizing
+  ca_cand <- data_lines[grepl("(^|\\s|['\"])CA(\\s|['\"]|$)", data_lines)]
+  if (length(ca_cand) == 0L) {
+    return(empty)
+  }
+
+  tok_list <- regmatches(ca_cand, gregexpr("'[^']*'|\"[^\"]*\"|\\S+", ca_cand))
+  tok_list <- tok_list[lengths(tok_list) == n_cols]
+  if (length(tok_list) == 0L) {
+    return(empty)
+  }
+  mat <- do.call(rbind, tok_list)
+  colnames(mat) <- col_names
+  unquote_cif <- function(x) gsub("^['\"]|['\"]$", "", x)
+
+  get_col <- function(nm) {
+    if (nm %in% colnames(mat)) unquote_cif(mat[, nm]) else NULL
+  }
+
+  atom_id <- get_col("label_atom_id")
+  if (is.null(atom_id)) {
+    atom_id <- get_col("auth_atom_id")
+  }
+  if (is.null(atom_id)) {
+    return(empty)
+  }
+
+  keep <- atom_id == "CA"
+  alt_id <- get_col("label_alt_id")
+  if (!is.null(alt_id)) {
+    keep <- keep & alt_id %in% c(".", "?", "", "A", "1")
+  }
+  ins_code <- get_col("pdbx_PDB_ins_code")
+  if (!is.null(ins_code)) {
+    keep <- keep & ins_code %in% c(".", "?", "")
+  }
+  model_num <- get_col("pdbx_PDB_model_num")
+  if (!is.null(model_num) && any(keep)) {
+    first_model <- model_num[which(keep)[1L]]
+    keep <- keep & (model_num == first_model)
+  }
+  if (!any(keep)) {
+    return(empty)
+  }
+
+  mat <- mat[keep, , drop = FALSE]
+  get_sub <- function(nm) {
+    if (nm %in% colnames(mat)) unquote_cif(mat[, nm]) else NULL
+  }
+
+  comp <- get_sub("label_comp_id")
+  if (is.null(comp)) {
+    comp <- get_sub("auth_comp_id")
+  }
+  if (is.null(comp)) {
+    return(empty)
+  }
+  aa <- unname(.PROTEOMNI_AA3_TO_1[toupper(comp)])
+
+  chain <- get_sub("auth_asym_id")
+  lbl_chain <- get_sub("label_asym_id")
+  if (is.null(chain)) {
+    chain <- lbl_chain
+  } else if (!is.null(lbl_chain)) {
+    bad_ch <- is.na(chain) | chain %in% c(".", "?", "")
+    chain[bad_ch] <- lbl_chain[bad_ch]
+  }
+  if (is.null(chain)) {
+    chain <- rep("A", nrow(mat))
+  }
+  chain[is.na(chain) | chain %in% c(".", "?", "")] <- "A"
+
+  auth_seq <- get_sub("auth_seq_id")
+  lbl_seq <- get_sub("label_seq_id")
+  resno <- if (!is.null(auth_seq)) {
+    suppressWarnings(as.integer(auth_seq))
+  } else {
+    rep(NA_integer_, nrow(mat))
+  }
+  if (!is.null(lbl_seq) && anyNA(resno)) {
+    miss <- is.na(resno)
+    resno[miss] <- suppressWarnings(as.integer(lbl_seq[miss]))
+  }
+
+  bfac_raw <- get_sub("B_iso_or_equiv")
+  bfac <- if (!is.null(bfac_raw)) {
+    suppressWarnings(as.numeric(bfac_raw))
+  } else {
+    rep(NA_real_, nrow(mat))
+  }
+
+  ok <- !is.na(aa) & !is.na(resno)
+  if (!any(ok)) {
+    return(empty)
+  }
+  df <- data.frame(
+    chain = chain[ok],
+    resno = resno[ok],
+    aa = aa[ok],
+    bfactor = bfac[ok],
+    stringsAsFactors = FALSE
+  )
+  df[!duplicated(paste0(df$chain, ":", df$resno)), , drop = FALSE]
+}
+
+#' Parse resolved protein CA residues (chain, resno, aa, bfactor) from a `.pdb`,
+#' `.ent`, `.cif`, or `.mmcif` file.
+parse_structure_residues <- function(path, format = NULL) {
+  if (!file.exists(path)) {
+    stop("Structure file not found: ", path, call. = FALSE)
+  }
+  if (is.null(format) || !nzchar(format)) {
+    ext <- tolower(tools::file_ext(path))
+    format <- if (ext %in% c("cif", "mmcif")) "cif" else "pdb"
+  }
+  format <- tolower(sub("^\\.", "", format))
+  lines <- readLines(path, warn = FALSE)
+  df <- if (format %in% c("cif", "mmcif")) {
+    parse_cif_residues(lines)
+  } else {
+    parse_pdb_residues(lines)
+  }
+  rownames(df) <- NULL
+  df
+}
+
+#' Fetch and cache an AlphaFold DB predicted structure for a UniProtKB accession.
+fetch_alphafold_structure <- function(
+  accession,
+  cache_dir = proteomni_structure_cache_dir(),
+  fragment = 1L,
+  timeout = 20
+) {
+  acc <- extract_uniprot_accession(accession)
+  if (is.na(acc)) {
+    stop(
+      sprintf("'%s' is not a valid UniProtKB accession (e.g. P04075).", as.character(accession)),
+      call. = FALSE
+    )
+  }
+  fragment <- max(1L, as.integer(fragment))
+  cache_rds <- file.path(cache_dir, sprintf("af_%s_F%d.rds", acc, fragment))
+  if (file.exists(cache_rds)) {
+    cached <- tryCatch(readRDS(cache_rds), error = function(e) NULL)
+    if (!is.null(cached) && file.exists(cached$path)) {
+      return(cached)
+    }
+  }
+
+  # EBI / Google Cloud CDN for alphafold.ebi.ac.uk/files/* requires a polite
+  # application User-Agent header (rejects bare libcurl User-Agent with HTTP 403).
+  ua <- httr::user_agent("proteOmni/1.0 (R Shiny Proteomics Dashboard)")
+
+  query_af_api <- function(q_acc) {
+    u <- sprintf("https://alphafold.ebi.ac.uk/api/prediction/%s", q_acc)
+    tryCatch(
+      httr::GET(u, ua, httr::timeout(timeout)),
+      error = function(e) {
+        stop("Could not connect to AlphaFold DB: ", conditionMessage(e), call. = FALSE)
+      }
+    )
+  }
+
+  resp <- query_af_api(acc)
+  st_code <- httr::status_code(resp)
+  # In AFDB v6, isoform entries (e.g. P04637-2) are often returned under the
+  # canonical base accession endpoint (/api/prediction/P04637).
+  if (st_code == 404L && grepl("-[0-9]+$", acc)) {
+    base_acc <- sub("-[0-9]+$", "", acc)
+    resp_base <- query_af_api(base_acc)
+    if (httr::status_code(resp_base) == 200L) {
+      resp <- resp_base
+      st_code <- 200L
+    }
+  }
+
+  if (st_code == 404L) {
+    iso_note <- if (grepl("-[0-9]+$", acc)) {
+      sprintf(
+        " Try the canonical accession '%s' or upload a custom .pdb/.cif file.",
+        sub("-[0-9]+$", "", acc)
+      )
+    } else {
+      " Try an RCSB PDB ID or upload a local .pdb/.cif file."
+    }
+    stop(
+      sprintf("AlphaFold DB has no predicted structure for UniProt accession %s.%s", acc, iso_note),
+      call. = FALSE
+    )
+  }
+  if (st_code != 200L) {
+    stop(sprintf("AlphaFold DB API request failed (HTTP %d).", st_code), call. = FALSE)
+  }
+
+  txt <- httr::content(resp, as = "text", encoding = "UTF-8")
+  meta <- tryCatch(
+    jsonlite::fromJSON(txt, simplifyDataFrame = TRUE),
+    error = function(e) NULL
+  )
+  if (is.null(meta) || !is.data.frame(meta) || nrow(meta) == 0L) {
+    stop(sprintf("AlphaFold DB returned empty metadata for %s.", acc), call. = FALSE)
+  }
+
+  # AFDB v6 returns canonical + isoform entries together; prefer exact accession
+  # match so isoforms are not mistaken for >2700-aa fragments.
+  isoform_note <- NULL
+  if ("uniprotAccession" %in% names(meta)) {
+    exact_rows <- which(!is.na(meta$uniprotAccession) & toupper(meta$uniprotAccession) == acc)
+    if (length(exact_rows) > 0L) {
+      meta <- meta[exact_rows, , drop = FALSE]
+    } else if (grepl("-[0-9]+$", acc)) {
+      stop(
+        sprintf(
+          "AlphaFold DB has no entry for isoform %s (available: %s). Try '%s' or upload a custom .pdb/.cif file.",
+          acc,
+          paste(head(unique(meta$uniprotAccession), 5), collapse = ", "),
+          sub("-[0-9]+$", "", acc)
+        ),
+        call. = FALSE
+      )
+    } else {
+      end_col <- if ("sequenceEnd" %in% names(meta)) meta$sequenceEnd else if ("uniprotEnd" %in% names(meta)) meta$uniprotEnd else rep(1L, nrow(meta))
+      best_ix <- which.max(replace(end_col, is.na(end_col), 0L))
+      meta <- meta[best_ix, , drop = FALSE]
+      isoform_note <- sprintf(
+        "No canonical AlphaFold DB entry found for %s; displaying longest available isoform %s.",
+        acc,
+        as.character(meta$uniprotAccession[1L])
+      )
+    }
+  }
+
+  if (nrow(meta) > 1L) {
+    st_col <- if ("uniprotStart" %in% names(meta)) meta$uniprotStart else if ("sequenceStart" %in% names(meta)) meta$sequenceStart else seq_len(nrow(meta))
+    meta <- meta[order(st_col), , drop = FALSE]
+  }
+
+  frag_idx <- min(fragment, nrow(meta))
+  row <- meta[frag_idx, , drop = FALSE]
+
+  # Prefer pdbUrl when present, falling back to cifUrl
+  pdb_url <- if ("pdbUrl" %in% names(row)) as.character(row$pdbUrl[1L]) else NA_character_
+  cif_url <- if ("cifUrl" %in% names(row)) as.character(row$cifUrl[1L]) else NA_character_
+
+  candidates <- list()
+  if (!is.na(pdb_url) && nzchar(pdb_url)) {
+    candidates[[length(candidates) + 1L]] <- list(url = pdb_url, fmt = "pdb")
+  }
+  if (!is.na(cif_url) && nzchar(cif_url)) {
+    candidates[[length(candidates) + 1L]] <- list(url = cif_url, fmt = "cif")
+  }
+  if (length(candidates) == 0L) {
+    stop(sprintf("AlphaFold DB metadata for %s contained no structure download URL.", acc), call. = FALSE)
+  }
+
+  dest_path <- NULL
+  chosen_fmt <- NULL
+  dl_errors <- character(0)
+  for (cand in candidates) {
+    target_file <- file.path(cache_dir, sprintf("af_%s_F%d.%s", acc, frag_idx, cand$fmt))
+    dl <- tryCatch(
+      httr::GET(
+        cand$url,
+        ua,
+        httr::write_disk(target_file, overwrite = TRUE),
+        httr::timeout(timeout)
+      ),
+      error = function(e) e
+    )
+    if (inherits(dl, "error")) {
+      dl_errors <- c(dl_errors, paste0(cand$fmt, ": ", conditionMessage(dl)))
+      if (file.exists(target_file)) unlink(target_file)
+      next
+    }
+    code <- httr::status_code(dl)
+    if (code == 200L && file.exists(target_file) && file.info(target_file)$size > 50) {
+      first_ln <- trimws(paste(readLines(target_file, n = 1L, warn = FALSE), collapse = ""))
+      if (!grepl("^<!doctype|^<html", first_ln, ignore.case = TRUE)) {
+        dest_path <- target_file
+        chosen_fmt <- cand$fmt
+        break
+      }
+    }
+    dl_errors <- c(dl_errors, sprintf("%s: HTTP %d", cand$fmt, code))
+    if (file.exists(target_file)) unlink(target_file)
+  }
+  if (is.null(dest_path)) {
+    detail <- if (length(dl_errors) > 0L) paste0(" (", paste(dl_errors, collapse = "; "), ")") else ""
+    stop(sprintf("Failed to download AlphaFold structure file for %s%s.", acc, detail), call. = FALSE)
+  }
+
+  res_df <- parse_structure_residues(dest_path, chosen_fmt)
+  if (nrow(res_df) == 0L) {
+    stop(sprintf("Downloaded AlphaFold file for %s contained no protein CA atoms.", acc), call. = FALSE)
+  }
+
+  uni_seq <- if ("uniprotSequence" %in% names(row) && !is.na(row$uniprotSequence[1L])) {
+    fasta_seq_normalize(row$uniprotSequence[1L])
+  } else if ("sequence" %in% names(row) && !is.na(row$sequence[1L])) {
+    fasta_seq_normalize(row$sequence[1L])
+  } else {
+    paste(res_df$aa, collapse = "")
+  }
+  entry_id <- if ("entryId" %in% names(row) && !is.na(row$entryId[1L])) {
+    as.character(row$entryId[1L])
+  } else {
+    paste0("AF-", acc, "-F", frag_idx)
+  }
+  desc <- if ("uniprotDescription" %in% names(row) && !is.na(row$uniprotDescription[1L])) {
+    as.character(row$uniprotDescription[1L])
+  } else {
+    ""
+  }
+
+  out <- list(
+    source = "alphafold",
+    id = entry_id,
+    accession = acc,
+    description = desc,
+    path = dest_path,
+    format = chosen_fmt,
+    sequence = uni_seq,
+    residues = res_df,
+    mean_plddt = mean(res_df$bfactor, na.rm = TRUE),
+    n_fragments = nrow(meta),
+    fragment = frag_idx,
+    uniprot_start = if ("uniprotStart" %in% names(row)) as.integer(row$uniprotStart[1L]) else min(res_df$resno),
+    uniprot_end = if ("uniprotEnd" %in% names(row)) as.integer(row$uniprotEnd[1L]) else max(res_df$resno),
+    isoform_note = isoform_note
+  )
+  tryCatch(saveRDS(out, cache_rds), error = function(e) NULL)
+  out
+}
+
+#' Fetch and cache an experimental structure from RCSB PDB by 4-character PDB ID.
+fetch_rcsb_structure <- function(
+  pdb_id,
+  cache_dir = proteomni_structure_cache_dir(),
+  timeout = 20
+) {
+  pid <- toupper(trimws(as.character(pdb_id[1L])))
+  if (!grepl("^[0-9][A-Z0-9]{3}$", pid)) {
+    stop(
+      sprintf("'%s' is not a valid 4-character RCSB PDB ID (e.g. 4ALD or 1CRN).", pid),
+      call. = FALSE
+    )
+  }
+  cache_rds <- file.path(cache_dir, sprintf("rcsb_%s.rds", pid))
+  if (file.exists(cache_rds)) {
+    cached <- tryCatch(readRDS(cache_rds), error = function(e) NULL)
+    if (!is.null(cached) && file.exists(cached$path)) {
+      return(cached)
+    }
+  }
+
+  dest_path <- file.path(cache_dir, sprintf("rcsb_%s.cif", pid))
+  cif_url <- sprintf("https://files.rcsb.org/download/%s.cif", pid)
+  resp <- tryCatch(
+    httr::GET(
+      cif_url,
+      httr::user_agent("proteOmni/1.0 (R Shiny Proteomics Dashboard)"),
+      httr::write_disk(dest_path, overwrite = TRUE),
+      httr::timeout(timeout)
+    ),
+    error = function(e) {
+      if (file.exists(dest_path)) unlink(dest_path)
+      stop("Could not connect to RCSB PDB: ", conditionMessage(e), call. = FALSE)
+    }
+  )
+  st_code <- httr::status_code(resp)
+  if (st_code == 404L) {
+    if (file.exists(dest_path)) unlink(dest_path)
+    stop(sprintf("RCSB PDB has no entry for PDB ID '%s'.", pid), call. = FALSE)
+  }
+  if (st_code != 200L || !file.exists(dest_path) || file.info(dest_path)$size < 50) {
+    if (file.exists(dest_path)) unlink(dest_path)
+    stop(sprintf("RCSB PDB download failed for '%s' (HTTP %d).", pid, st_code), call. = FALSE)
+  }
+
+  res_df <- parse_structure_residues(dest_path, "cif")
+  if (nrow(res_df) == 0L) {
+    stop(sprintf("RCSB PDB entry '%s' contains no standard protein CA backbone residues.", pid), call. = FALSE)
+  }
+
+  out <- list(
+    source = "rcsb",
+    id = pid,
+    accession = NA_character_,
+    description = sprintf("RCSB PDB %s (Chains: %s)", pid, paste(unique(res_df$chain), collapse = ", ")),
+    path = dest_path,
+    format = "cif",
+    sequence = NULL,
+    residues = res_df,
+    mean_plddt = NA_real_,
+    n_fragments = 1L,
+    fragment = 1L
+  )
+  tryCatch(saveRDS(out, cache_rds), error = function(e) NULL)
+  out
+}
+
+#' Load and validate a user-uploaded local `.pdb`, `.ent`, `.cif`, or `.mmcif` file.
+load_local_structure <- function(
+  datapath,
+  original_filename = basename(datapath),
+  cache_dir = proteomni_structure_cache_dir()
+) {
+  if (is.null(datapath) || !file.exists(datapath)) {
+    stop("Uploaded structure file does not exist.", call. = FALSE)
+  }
+  ext <- tolower(tools::file_ext(original_filename))
+  if (!nzchar(ext)) {
+    ext <- tolower(tools::file_ext(datapath))
+  }
+  if (!ext %in% c("pdb", "ent", "cif", "mmcif")) {
+    stop(
+      sprintf("Unsupported structure file extension '.%s'. Upload a .pdb, .cif, or .mmcif file.", ext),
+      call. = FALSE
+    )
+  }
+  fmt <- if (ext %in% c("cif", "mmcif")) "cif" else "pdb"
+  safe_base <- gsub("[^A-Za-z0-9_.-]", "_", tools::file_path_sans_ext(basename(original_filename)))
+  dest_path <- file.path(
+    cache_dir,
+    sprintf("local_%s_%s.%s", safe_base, format(Sys.time(), "%H%M%OS3"), fmt)
+  )
+  file.copy(datapath, dest_path, overwrite = TRUE)
+
+  res_df <- parse_structure_residues(dest_path, fmt)
+  if (nrow(res_df) == 0L) {
+    stop(
+      sprintf("Uploaded file '%s' contains no parseable protein CA backbone residues.", original_filename),
+      call. = FALSE
+    )
+  }
+
+  list(
+    source = "upload",
+    id = basename(original_filename),
+    accession = NA_character_,
+    description = sprintf("Local file (%s, Chains: %s)", basename(original_filename), paste(unique(res_df$chain), collapse = ", ")),
+    path = dest_path,
+    format = fmt,
+    sequence = NULL,
+    residues = res_df,
+    mean_plddt = NA_real_,
+    n_fragments = 1L,
+    fragment = 1L
+  )
+}
+
+#' Convert a boolean mask over `res_df` (`chain`, `resno`) into a compact NGL.js
+#' selection expression (e.g. `"(10-25 or 48-63) and :A"`).
+res_mask_to_ngl_sele <- function(res_df, mask) {
+  if (is.null(res_df) || nrow(res_df) == 0L || length(mask) != nrow(res_df)) {
+    return("")
+  }
+  mask <- !is.na(mask) & mask
+  if (!any(mask)) {
+    return("")
+  }
+  sub <- res_df[mask, c("chain", "resno"), drop = FALSE]
+  chains <- unique(sub$chain)
+  chain_exprs <- character(length(chains))
+
+  for (ci in seq_along(chains)) {
+    ch <- chains[ci]
+    rnos <- sort(unique(as.integer(sub$resno[sub$chain == ch])))
+    # Contiguous positive residue numbers collapse to "start-end"; negative
+    # author residue numbers are emitted individually to avoid "-5--1" syntax.
+    if (length(rnos) == 1L) {
+      ranges <- as.character(rnos)
+    } else {
+      can_merge <- (diff(rnos) == 1L) & (rnos[-length(rnos)] >= 1L) & (rnos[-1L] >= 1L)
+      grp <- cumsum(c(TRUE, !can_merge))
+      ranges <- vapply(
+        split(rnos, grp),
+        function(g) {
+          if (length(g) == 1L) as.character(g) else paste0(g[1L], "-", g[length(g)])
+        },
+        character(1),
+        USE.NAMES = FALSE
+      )
+    }
+    r_str <- paste(ranges, collapse = " or ")
+    if (nzchar(ch)) {
+      if (length(ranges) == 1L && !grepl("\\s", r_str)) {
+        chain_exprs[ci] <- sprintf("%s:%s", r_str, ch)
+      } else {
+        chain_exprs[ci] <- sprintf("(%s) and :%s", r_str, ch)
+      }
+    } else {
+      chain_exprs[ci] <- if (length(ranges) > 1L) paste0("(", r_str, ")") else r_str
+    }
+  }
+
+  if (length(chain_exprs) == 1L) {
+    chain_exprs
+  } else {
+    paste(sprintf("(%s)", chain_exprs), collapse = " or ")
+  }
+}
+
+#' Map identified peptides (with optional Proteotypic / Shared classification
+#' and PSM counts) onto a parsed 3D structure's resolved backbone residues.
+map_peptides_to_structure <- function(
+  structure_obj,
+  peptides_df,
+  ref_seq = NULL,
+  il_equivalent = FALSE
+) {
+  res_df <- structure_obj$residues
+  n_res <- nrow(res_df)
+  covered <- rep(FALSE, n_res)
+  proteotypic_mask <- rep(FALSE, n_res)
+  shared_mask <- rep(FALSE, n_res)
+  depth <- numeric(n_res)
+
+  empty_tbl <- data.frame(
+    Peptide = character(0),
+    Chain = character(0),
+    Start = integer(0),
+    End = integer(0),
+    Length = integer(0),
+    Classification = character(0),
+    Count = numeric(0),
+    ngl_sele = character(0),
+    stringsAsFactors = FALSE
+  )
+
+  # Normalize and deduplicate input peptide table
+  if (is.null(peptides_df) || nrow(peptides_df) == 0L || n_res == 0L) {
+    peps_agg <- data.frame(
+      peptide = character(0),
+      classification = character(0),
+      count = numeric(0),
+      stringsAsFactors = FALSE
+    )
+  } else {
+    raw_p <- toupper(gsub("[^A-Za-z]", "", as.character(peptides_df$peptide)))
+    raw_cls <- if ("classification" %in% names(peptides_df)) {
+      as.character(peptides_df$classification)
+    } else {
+      rep("Proteotypic", nrow(peptides_df))
+    }
+    raw_cls[is.na(raw_cls) | !raw_cls %in% c("Proteotypic", "Shared")] <- "Proteotypic"
+    raw_cnt <- if ("count" %in% names(peptides_df)) {
+      suppressWarnings(as.numeric(peptides_df$count))
+    } else {
+      rep(1, nrow(peptides_df))
+    }
+    raw_cnt[is.na(raw_cnt) | raw_cnt <= 0] <- 1
+
+    keep_p <- !is.na(raw_p) & nzchar(raw_p)
+    if (!any(keep_p)) {
+      peps_agg <- data.frame(
+        peptide = character(0),
+        classification = character(0),
+        count = numeric(0),
+        stringsAsFactors = FALSE
+      )
+    } else {
+      dt_p <- data.table::data.table(
+        peptide = raw_p[keep_p],
+        classification = raw_cls[keep_p],
+        count = raw_cnt[keep_p]
+      )
+      peps_agg <- as.data.frame(
+        dt_p[,
+          .(
+            classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared",
+            count = sum(count)
+          ),
+          by = peptide
+        ]
+      )
+    }
+  }
+
+  # Use structure_obj$sequence when ref_seq is not supplied (e.g. AlphaFold DB)
+  eff_ref <- if (!is.null(ref_seq) && length(ref_seq) == 1L && !is.na(ref_seq) && nzchar(ref_seq)) {
+    fasta_seq_normalize(ref_seq)
+  } else if (!is.null(structure_obj$sequence) && length(structure_obj$sequence) == 1L &&
+             !is.na(structure_obj$sequence) && nzchar(structure_obj$sequence)) {
+    fasta_seq_normalize(structure_obj$sequence)
+  } else {
+    NULL
+  }
+
+  mapped_rows <- list()
+  pep_was_mapped <- rep(FALSE, nrow(peps_agg))
+
+  if (nrow(peps_agg) > 0L) {
+    chains <- unique(res_df$chain)
+    for (ch in chains) {
+      ch_idx <- which(res_df$chain == ch)
+      sub_res <- res_df[ch_idx, , drop = FALSE]
+      m <- nrow(sub_res)
+
+      # Build gap-aware string over resolved chain coordinates ("*" at breaks)
+      if (m == 1L) {
+        gapped_chars <- sub_res$aa
+        char_to_row <- 1L
+      } else {
+        gaps <- diff(sub_res$resno) != 1L
+        n_chars <- m + sum(gaps)
+        gapped_chars <- character(n_chars)
+        char_to_row <- integer(n_chars)
+        pos_cursor <- 1L
+        for (ri in seq_len(m)) {
+          gapped_chars[pos_cursor] <- sub_res$aa[ri]
+          char_to_row[pos_cursor] <- ri
+          pos_cursor <- pos_cursor + 1L
+          if (ri < m && gaps[ri]) {
+            gapped_chars[pos_cursor] <- "*"
+            char_to_row[pos_cursor] <- NA_integer_
+            pos_cursor <- pos_cursor + 1L
+          }
+        }
+      }
+      gapped_seq <- paste0(gapped_chars, collapse = "")
+
+      # Check whether sub_res$resno indexes 1:1 into eff_ref (standard for AlphaFold
+      # and canonical-numbered PDB chains, even with missing unresolved loops).
+      ref_pos_for_row <- rep(NA_integer_, m)
+      has_1to1_ref <- FALSE
+      if (!is.null(eff_ref)) {
+        ref_len <- nchar(eff_ref)
+        in_rng <- sub_res$resno >= 1L & sub_res$resno <= ref_len
+        if (all(in_rng)) {
+          ref_aas <- strsplit(eff_ref, "", fixed = TRUE)[[1L]][sub_res$resno]
+          cmp_a <- if (isTRUE(il_equivalent)) chartr("I", "L", ref_aas) else ref_aas
+          cmp_b <- if (isTRUE(il_equivalent)) chartr("I", "L", sub_res$aa) else sub_res$aa
+          if (mean(cmp_a == cmp_b) >= 0.98) {
+            ref_pos_for_row <- sub_res$resno
+            has_1to1_ref <- TRUE
+          }
+        }
+        # Shifted/tagged PDB chain alignment fallback via Biostrings
+        if (!has_1to1_ref &&
+            requireNamespace("Biostrings", quietly = TRUE) &&
+            m >= 10L && m <= 5000L && ref_len >= 10L && ref_len <= 5000L) {
+          al <- tryCatch(
+            Biostrings::pairwiseAlignment(
+              pattern = paste0(sub_res$aa, collapse = ""),
+              subject = eff_ref,
+              type = "local"
+            ),
+            error = function(e) NULL
+          )
+          if (!is.null(al) && Biostrings::nchar(al) >= 10L && Biostrings::pid(al) >= 80) {
+            pat_str <- as.character(Biostrings::alignedPattern(al))
+            subj_str <- as.character(Biostrings::alignedSubject(al))
+            pat_start <- Biostrings::start(Biostrings::pattern(al))
+            subj_start <- Biostrings::start(Biostrings::subject(al))
+            p_chars <- strsplit(pat_str, "", fixed = TRUE)[[1L]]
+            s_chars <- strsplit(subj_str, "", fixed = TRUE)[[1L]]
+            p_cur <- pat_start
+            s_cur <- subj_start
+            for (ai in seq_along(p_chars)) {
+              has_p <- p_chars[ai] != "-"
+              has_s <- s_chars[ai] != "-"
+              if (has_p && has_s && p_cur <= m) {
+                ref_pos_for_row[p_cur] <- s_cur
+              }
+              if (has_p) p_cur <- p_cur + 1L
+              if (has_s) s_cur <- s_cur + 1L
+            }
+          }
+        }
+      }
+
+      has_ref_map <- any(!is.na(ref_pos_for_row))
+
+      for (pi in seq_len(nrow(peps_agg))) {
+        pep <- peps_agg$peptide[pi]
+        cls <- peps_agg$classification[pi]
+        cnt <- peps_agg$count[pi]
+        plen <- nchar(pep)
+
+        matched_row_sets <- list()
+
+        # Path A: map onto reference sequence and project onto resolved structure rows
+        if (has_ref_map && !is.null(eff_ref)) {
+          r_starts <- peptide_starts(pep, eff_ref, il_equivalent = il_equivalent)
+          if (length(r_starts) > 0L) {
+            for (rs in r_starts) {
+              re <- rs + plen - 1L
+              hit_rows <- which(!is.na(ref_pos_for_row) & ref_pos_for_row >= rs & ref_pos_for_row <= re)
+              if (length(hit_rows) > 0L) {
+                matched_row_sets[[length(matched_row_sets) + 1L]] <- hit_rows
+              }
+            }
+          }
+        }
+
+        # Path B: direct match on gapped resolved chain sequence (handles custom
+        # structures without FASTA, engineered mutations, or fusion tags)
+        if (length(matched_row_sets) == 0L) {
+          g_starts <- peptide_starts(pep, gapped_seq, il_equivalent = il_equivalent)
+          if (length(g_starts) > 0L) {
+            for (gs in g_starts) {
+              ge <- gs + plen - 1L
+              rows_hit <- char_to_row[gs:ge]
+              rows_hit <- rows_hit[!is.na(rows_hit)]
+              if (length(rows_hit) == plen) {
+                matched_row_sets[[length(matched_row_sets) + 1L]] <- rows_hit
+              }
+            }
+          }
+        }
+
+        if (length(matched_row_sets) > 0L) {
+          pep_was_mapped[pi] <- TRUE
+          for (rset in matched_row_sets) {
+            g_idx <- ch_idx[rset]
+            covered[g_idx] <- TRUE
+            depth[g_idx] <- depth[g_idx] + cnt
+            if (identical(cls, "Proteotypic")) {
+              proteotypic_mask[g_idx] <- TRUE
+            } else {
+              shared_mask[g_idx] <- TRUE
+            }
+            r_min <- min(sub_res$resno[rset])
+            r_max <- max(sub_res$resno[rset])
+            row_mask <- rep(FALSE, nrow(sub_res))
+            row_mask[rset] <- TRUE
+            mapped_rows[[length(mapped_rows) + 1L]] <- data.frame(
+              Peptide = pep,
+              Chain = ch,
+              Start = r_min,
+              End = r_max,
+              Length = plen,
+              Classification = cls,
+              Count = cnt,
+              ngl_sele = res_mask_to_ngl_sele(sub_res, row_mask),
+              stringsAsFactors = FALSE
+            )
+          }
+        }
+      }
+    }
+  }
+
+  shared_only_mask <- covered & !proteotypic_mask
+  mapped_tbl <- if (length(mapped_rows) > 0L) {
+    tb <- do.call(rbind, mapped_rows)
+    tb <- tb[order(tb$Chain, tb$Start, tb$End), , drop = FALSE]
+    rownames(tb) <- NULL
+    tb
+  } else {
+    empty_tbl
+  }
+
+  is_af <- identical(structure_obj$source, "alphafold")
+  plddt_all <- if (is_af) mean(res_df$bfactor, na.rm = TRUE) else NA_real_
+  plddt_cov <- if (is_af && any(covered)) mean(res_df$bfactor[covered], na.rm = TRUE) else NA_real_
+  plddt_uncov <- if (is_af && any(!covered)) mean(res_df$bfactor[!covered], na.rm = TRUE) else NA_real_
+
+  mapped_peps_sub <- peps_agg[pep_was_mapped, , drop = FALSE]
+
+  list(
+    covered = covered,
+    proteotypic = proteotypic_mask,
+    shared = shared_mask,
+    shared_only = shared_only_mask,
+    depth = depth,
+    sele_all = res_mask_to_ngl_sele(res_df, covered),
+    sele_proteotypic = res_mask_to_ngl_sele(res_df, proteotypic_mask),
+    sele_shared_only = res_mask_to_ngl_sele(res_df, shared_only_mask),
+    mapped_table = mapped_tbl,
+    n_residues_total = n_res,
+    n_residues_covered = sum(covered),
+    coverage_pct = if (n_res > 0L) 100 * sum(covered) / n_res else 0,
+    n_peptides_input = nrow(peps_agg),
+    n_peptides_mapped = sum(pep_was_mapped),
+    n_proteotypic_mapped = sum(mapped_peps_sub$classification == "Proteotypic"),
+    n_shared_mapped = sum(mapped_peps_sub$classification == "Shared"),
+    mean_plddt_all = plddt_all,
+    mean_plddt_covered = plddt_cov,
+    mean_plddt_uncovered = plddt_uncov
+  )
+}
+
+#' Build an NGLVieweR coloring specification combining base structure coloring
+#' (AlphaFold 4-band pLDDT, uniform slate, chain, secondary structure, or
+#' rainbow) with optional single-color or 2-color (proteotypic vs. shared)
+#' peptide coverage highlighting.
+build_ngl_color_spec <- function(
+  res_df,
+  cov_map,
+  base_scheme = "plddt",
+  show_coverage = TRUE,
+  split_proteotypic = FALSE,
+  cov_color = "#e63946",
+  shared_color = "#f4a261",
+  uniform_color = "#94a3b8",
+  is_alphafold = TRUE
+) {
+  # Fall back from pLDDT to uniform slate when B-factors are missing or non-AF
+  eff_base <- base_scheme
+  if (identical(eff_base, "plddt") &&
+      (!isTRUE(is_alphafold) || all(is.na(res_df$bfactor)))) {
+    eff_base <- "uniform"
+  }
+
+  # Coverage selection pairs: [[color, sele], ...]
+  cov_pairs <- list()
+  if (isTRUE(show_coverage) && !is.null(cov_map) && cov_map$n_residues_covered > 0L) {
+    if (isTRUE(split_proteotypic)) {
+      if (nzchar(cov_map$sele_proteotypic)) {
+        cov_pairs[[length(cov_pairs) + 1L]] <- c(cov_color, cov_map$sele_proteotypic)
+      }
+      if (nzchar(cov_map$sele_shared_only)) {
+        cov_pairs[[length(cov_pairs) + 1L]] <- c(shared_color, cov_map$sele_shared_only)
+      }
+    } else if (nzchar(cov_map$sele_all)) {
+      cov_pairs[[length(cov_pairs) + 1L]] <- c(cov_color, cov_map$sele_all)
+    }
+  }
+
+  # For pLDDT or uniform base themes, compile a single NGL selection scheme
+  # (renders one continuous mesh with zero z-fighting or boundary gaps).
+  if (eff_base %in% c("plddt", "uniform")) {
+    base_pairs <- if (identical(eff_base, "plddt")) {
+      bf <- res_df$bfactor
+      bf[is.na(bf)] <- 0
+      p_list <- list()
+      s_vh <- res_mask_to_ngl_sele(res_df, bf >= 90)
+      s_hi <- res_mask_to_ngl_sele(res_df, bf >= 70 & bf < 90)
+      s_lo <- res_mask_to_ngl_sele(res_df, bf >= 50 & bf < 70)
+      if (nzchar(s_vh)) p_list[[length(p_list) + 1L]] <- c("#0053D6", s_vh)
+      if (nzchar(s_hi)) p_list[[length(p_list) + 1L]] <- c("#65CBF3", s_hi)
+      if (nzchar(s_lo)) p_list[[length(p_list) + 1L]] <- c("#FFDB13", s_lo)
+      p_list[[length(p_list) + 1L]] <- c("#FF7D45", "*")
+      p_list
+    } else {
+      list(c(uniform_color, "*"))
+    }
+    scheme_list <- c(cov_pairs, base_pairs)
+    return(list(
+      mode = "selection_scheme",
+      base_color = scheme_list,
+      overlays = list()
+    ))
+  }
+
+  # For built-in NGL dynamic schemes (chainname, sstruc, residueindex), keep
+  # base_color as the scheme name and return enlarged cartoon overlays for coverage.
+  overlays <- lapply(seq_along(cov_pairs), function(i) {
+    list(
+      name = paste0("proteomni_cov_overlay_", i),
+      color = cov_pairs[[i]][1L],
+      sele = cov_pairs[[i]][2L]
+    )
+  })
+  list(
+    mode = "builtin_plus_overlay",
+    base_color = eff_base,
+    overlays = overlays
+  )
+}
+
+# Module-safe NGLVieweR_proxy constructor: NGLVieweR::NGLVieweR_proxy() calls
+# `nzchar(session$ns(NULL))`, which evaluates to `logical(0)` inside
+# `shiny::moduleServer()` on R >= 4.2.
+ngl_proxy_safe <- function(id, session = shiny::getDefaultReactiveDomain()) {
+  if (is.null(session)) {
+    stop("ngl_proxy_safe() must be called inside a Shiny server context.", call. = FALSE)
+  }
+  full_id <- if (!is.null(session$ns)) session$ns(id) else id
+  structure(list(id = full_id, session = session), class = "NGLVieweR_proxy")
+}
+
+# Small stat card matching proteOmni's SeqProfile aesthetic.
+prot3d_stat_card <- function(label, value, sub = NULL) {
+  tags$div(
+    style = "flex:1 1 155px;background:#f4f6f8;border:1px solid #e2e8f0;border-radius:8px;padding:8px 12px;",
+    tags$div(
+      style = "font-size:11px;color:#64748b;text-transform:uppercase;font-weight:700;letter-spacing:.4px;",
+      label
+    ),
+    tags$div(
+      style = "font-size:15px;font-weight:700;color:#17202a;margin-top:2px;",
+      value
+    ),
+    if (!is.null(sub) && nzchar(sub)) {
+      tags$div(style = "font-size:11px;color:#64748b;margin-top:1px;", sub)
+    }
+  )
+}
+
+#' Extract a UniProt accession or FASTA header ID from a single-sequence input
+#' box (used by mod_SeqProfile.r and mod_TargetDesign.r).
+extract_sequence_box_protein_id <- function(seq_text, accession_input = NULL) {
+  cs <- tryCatch(clean_protein_sequence(seq_text), error = function(e) NULL)
+  if (!is.null(cs) && !is.na(cs$header) && nzchar(trimws(cs$header))) {
+    acc <- extract_uniprot_accession(cs$header)
+    if (!is.na(acc)) {
+      return(acc)
+    }
+    hid <- fasta_header_ids(cs$header)
+    if (length(hid) > 0L && nzchar(hid[1L])) {
+      return(hid[1L])
+    }
+  }
+  acc_in <- trimws(as.character(accession_input %||% ""))
+  if (nzchar(acc_in)) {
+    return(acc_in)
+  }
+  ""
+}
+
+#' Reusable UI for the Interactive 3D Protein Structure & Peptide Coverage Viewer.
+#'
+#' @param id Module namespace ID.
+#' @param embedded Logical. When TRUE (used inside DIA-NN and FragPipe existing
+#'   protein views), uses the parent view's protein selector instead of showing
+#'   a duplicate dropdown and omits outer tab chrome.
+#' @param de_novo Logical. When TRUE (InstaNovo and Casanovo), highlights direct
+#'   UniProt accession lookup and I/L-equivalent peptide alignment.
+#' @param single_protein Logical. When TRUE (SeqProfile and TargetDesign), binds
+#'   to the single target sequence entered in the module's sequence input box.
+#' @param sample_label Label for the sample/subset dropdown when `!embedded`.
+#' @param all_samples_label Choice label for `"__all__"` in `sample_filter`.
+#' @param coverage_label Checkbox label for `show_coverage`.
+Protein3D_ui <- function(
+  id,
+  embedded = FALSE,
+  de_novo = FALSE,
+  single_protein = FALSE,
+  sample_label = "Sample / Run Filter:",
+  all_samples_label = "All Samples",
+  coverage_label = "Display identified peptide coverage"
+) {
+  ns <- NS(id)
+
+  controls_content <- tagList(
+    if (isTRUE(de_novo)) {
+      tags$div(
+        style = "background:#eef6fb;border-left:4px solid #1B4965;padding:8px 12px;margin-bottom:12px;border-radius:4px;font-size:12.5px;color:#1a2332;",
+        icon("circle-info"),
+        tags$strong(" De Novo 3D Peptide Mapping (I/L-equivalent): "),
+        "Select a protein mapped from your uploaded FASTA, or enter any UniProtKB accession directly to align filtered ",
+        tags$em("de novo"),
+        " peptides onto its 3D structure (Isoleucine and Leucine matched equivalently)."
+      )
+    },
+    fluidRow(
+      if (!isTRUE(embedded) && !isTRUE(single_protein)) {
+        column(
+          3,
+          selectizeInput(
+            ns("protein_id"),
+            if (isTRUE(de_novo)) "FASTA-Mapped Protein:" else "Select Protein from Data:",
+            choices = NULL,
+            width = "100%"
+          )
+        )
+      } else {
+        column(
+          3,
+          tags$div(
+            style = "margin-bottom:15px;",
+            tags$label(
+              class = "control-label",
+              if (isTRUE(single_protein)) "Active Target Protein:" else "Active Protein (from selector above):"
+            ),
+            uiOutput(ns("embedded_protein_badge"))
+          )
+        )
+      },
+      column(
+        2,
+        textInput(
+          ns("manual_uniprot"),
+          if (isTRUE(de_novo)) "Or Direct UniProt ID:" else "UniProt Override (opt.):",
+          placeholder = "e.g. P04075",
+          width = "100%"
+        )
+      ),
+      column(
+        3,
+        selectInput(
+          ns("structure_source"),
+          "3D Structure Source:",
+          choices = c(
+            "AlphaFold DB (Auto by UniProt)" = "alphafold",
+            "RCSB PDB (4-char PDB ID)" = "rcsb",
+            "Upload Local File (.pdb / .cif)" = "upload"
+          ),
+          selected = "alphafold",
+          width = "100%"
+        )
+      ),
+      if (!isTRUE(embedded)) {
+        column(
+          2,
+          selectInput(
+            ns("sample_filter"),
+            sample_label,
+            choices = stats::setNames("__all__", all_samples_label),
+            selected = "__all__",
+            width = "100%"
+          )
+        )
+      } else {
+        column(
+          2,
+          uiOutput(ns("fragment_selector_ui"))
+        )
+      },
+      column(
+        2,
+        tags$div(
+          style = "margin-top:25px;",
+          actionButton(
+            ns("load_3d"),
+            "Load 3D Structure",
+            icon = icon("cube"),
+            class = "btn-primary",
+            style = "width:100%;font-weight:700;"
+          )
+        )
+      )
+    ),
+
+    # Conditional inputs for RCSB PDB ID, local file upload, or AF fragment
+    fluidRow(
+      conditionalPanel(
+        condition = sprintf("input['%s'] == 'rcsb'", ns("structure_source")),
+        column(
+          4,
+          textInput(
+            ns("pdb_id"),
+            "RCSB PDB ID (4 characters):",
+            placeholder = "e.g. 4ALD or 1CRN",
+            width = "100%"
+          )
+        )
+      ),
+      conditionalPanel(
+        condition = sprintf("input['%s'] == 'upload'", ns("structure_source")),
+        column(
+          5,
+          fileInput(
+            ns("structure_file"),
+            "Upload Protein Structure (.pdb, .cif, .mmcif):",
+            accept = c(".pdb", ".ent", ".cif", ".mmcif"),
+            placeholder = "model.cif",
+            width = "100%"
+          )
+        )
+      ),
+      if (!isTRUE(embedded)) {
+        column(3, uiOutput(ns("fragment_selector_ui")))
+      }
+    ),
+
+    tags$hr(style = "margin:8px 0 12px;border-color:#e2e8f0;"),
+
+    # Live proxy-driven Coverage & Representation controls (no camera reset!)
+    fluidRow(
+      column(
+        3,
+        checkboxInput(
+          ns("show_coverage"),
+          tags$strong(coverage_label),
+          value = TRUE
+        ),
+        conditionalPanel(
+          condition = sprintf("input['%s'] == true", ns("show_coverage")),
+          checkboxInput(
+            ns("split_proteotypic"),
+            "Distinguish proteotypic vs. shared peptides",
+            value = FALSE
+          ),
+          checkboxInput(
+            ns("show_sidechains"),
+            "Show sidechains on covered regions",
+            value = FALSE
+          )
+        )
+      ),
+      column(
+        2,
+        colourpicker::colourInput(
+          ns("cov_color"),
+          "Mapped / Proteotypic colour",
+          value = "#e63946"
+        )
+      ),
+      column(
+        2,
+        conditionalPanel(
+          condition = sprintf(
+            "input['%s'] == true && input['%s'] == true",
+            ns("show_coverage"),
+            ns("split_proteotypic")
+          ),
+          colourpicker::colourInput(
+            ns("shared_color"),
+            "Shared peptide colour",
+            value = "#f4a261"
+          )
+        )
+      ),
+      column(
+        2,
+        selectInput(
+          ns("base_repr"),
+          "3D Representation:",
+          choices = c(
+            "Cartoon" = "cartoon",
+            "Cartoon + Surface" = "cartoon+surface",
+            "Backbone" = "backbone",
+            "Licorice" = "licorice"
+          ),
+          selected = "cartoon",
+          width = "100%"
+        )
+      ),
+      column(
+        3,
+        selectInput(
+          ns("base_scheme"),
+          "Uncovered / Base Colouring:",
+          choices = c(
+            "AlphaFold pLDDT Confidence" = "plddt",
+            "Uniform Slate Grey" = "uniform",
+            "Chain ID" = "chainname",
+            "Secondary Structure" = "sstruc",
+            "N-to-C Rainbow" = "residueindex"
+          ),
+          selected = "plddt",
+          width = "100%"
+        )
+      )
+    )
+  )
+
+  viewer_content <- tagList(
+    uiOutput(ns("status_banner_ui")),
+    uiOutput(ns("summary_strip_ui")),
+    uiOutput(ns("legend_bar_ui")),
+    tags$div(
+      style = "display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin:8px 0;",
+      tags$div(
+        style = "display:flex;align-items:center;gap:14px;font-size:12.5px;color:#475569;",
+        radioButtons(
+          ns("bg_mode"),
+          label = NULL,
+          choices = c("Light stage" = "light", "Dark stage" = "dark"),
+          selected = "light",
+          inline = TRUE
+        ),
+        checkboxInput(ns("spin"), "Spin 3D model", value = FALSE, width = "auto")
+      ),
+      tags$div(
+        style = "display:flex;align-items:center;gap:6px;",
+        uiOutput(ns("clicked_residue_ui")),
+        actionButton(
+          ns("reset_view"),
+          "Reset Camera",
+          icon = icon("compress"),
+          class = "btn btn-default btn-sm"
+        ),
+        actionButton(
+          ns("snapshot"),
+          "Download Snapshot (.png)",
+          icon = icon("camera"),
+          class = "btn btn-default btn-sm"
+        )
+      )
+    ),
+    tags$div(
+      style = "border:1px solid #cbd5e1;border-radius:8px;overflow:hidden;position:relative;min-height:540px;background:#ffffff;",
+      NGLVieweR::NGLVieweROutput(ns("viewer"), width = "100%", height = "540px")
+    ),
+    tags$div(
+      style = "margin-top:12px;",
+      uiOutput(ns("mapped_table_box_ui"))
+    )
+  )
+
+  if (isTRUE(embedded)) {
+    return(tagList(
+      tags$hr(style = "margin:18px 0 14px;border-top:2px solid #dee2e6;"),
+      tags$h4(
+        style = "font-weight:700;color:#1B4965;margin:0 0 12px 0;",
+        icon("cube"),
+        " Interactive 3D Protein Structure & Peptide Coverage"
+      ),
+      controls_content,
+      viewer_content
+    ))
+  }
+
+  tagList(
+    fluidRow(
+      shinydashboard::box(
+        title = tagList(icon("sliders"), " 3D Structure & Peptide Coverage Controls"),
+        status = "primary",
+        solidHeader = TRUE,
+        width = 12,
+        collapsible = TRUE,
+        controls_content
+      )
+    ),
+    fluidRow(
+      shinydashboard::box(
+        title = tagList(icon("cube"), " Interactive 3D Protein Structure"),
+        status = "primary",
+        solidHeader = TRUE,
+        width = 12,
+        viewer_content
+      )
+    )
+  )
+}
+
+#' Reusable Server for the Interactive 3D Protein Structure & Peptide Coverage Viewer.
+#'
+#' @param id Module namespace ID.
+#' @param records_r Reactive returning a data.frame with columns:
+#'   `protein_ids` (character), `peptide` (stripped AA sequence), and optional
+#'   `classification` ("Proteotypic"/"Shared"/"Unmapped"), `sample`, `count`.
+#' @param fasta_seqs_r Optional reactive returning FASTA sequences (named
+#'   character vector, seqinr list, or AAStringSet).
+#' @param fasta_headers_r Optional reactive returning raw FASTA header strings.
+#' @param id_lookup_r Optional reactive returning a named character vector
+#'   mapping display protein IDs (e.g. entry_name) to UniProt accessions.
+#' @param external_protein_r Optional reactive supplying the selected protein
+#'   from an outer view (used when `embedded = TRUE`).
+#' @param external_sample_r Optional reactive supplying the selected sample from
+#'   an outer view (used when `embedded = TRUE`).
+#' @param de_novo Logical. Enables I/L-equivalent matching and direct alignment
+#'   of all filtered de novo peptides onto a user-specified UniProt/PDB/uploaded
+#'   protein structure.
+#' @param embedded Logical. Matches `Protein3D_ui(..., embedded = ...)`.
+Protein3D_server <- function(
+  id,
+  records_r,
+  fasta_seqs_r = reactive(NULL),
+  fasta_headers_r = reactive(NULL),
+  id_lookup_r = reactive(NULL),
+  external_protein_r = NULL,
+  external_sample_r = NULL,
+  de_novo = FALSE,
+  embedded = FALSE,
+  single_protein = FALSE,
+  all_samples_label = "All Samples"
+) {
+  moduleServer(id, function(input, output, session) {
+    ns <- session$ns
+
+    norm_fasta <- reactive({
+      fs <- tryCatch(fasta_seqs_r(), error = function(e) NULL)
+      normalize_fasta_seq_map(fs)
+    })
+
+    norm_headers <- reactive({
+      hdr <- tryCatch(fasta_headers_r(), error = function(e) NULL)
+      if (!is.null(hdr) && length(hdr) > 0L) {
+        return(sub("^>", "", as.character(hdr)))
+      }
+      fs <- tryCatch(fasta_seqs_r(), error = function(e) NULL)
+      if (!is.null(fs) && !is.null(attr(fs, "fasta_headers"))) {
+        return(as.character(attr(fs, "fasta_headers")))
+      }
+      if (!is.null(fs) && !is.null(names(fs))) {
+        return(sub("^>", "", names(fs)))
+      }
+      character(0)
+    })
+
+    # Populate standalone protein & sample selectors
+    if (!isTRUE(embedded)) {
+      observe({
+        rec <- tryCatch(records_r(), error = function(e) NULL)
+        all_choice <- stats::setNames("__all__", all_samples_label)
+        if (is.null(rec) || nrow(rec) == 0L) {
+          if (!isTRUE(single_protein)) {
+            updateSelectizeInput(session, "protein_id", choices = character(0), server = TRUE)
+          }
+          updateSelectInput(session, "sample_filter", choices = all_choice)
+          return()
+        }
+        if (!isTRUE(single_protein)) {
+          choices <- extract_selectable_proteins(rec$protein_ids, rec$peptide)
+          prev <- isolate(input$protein_id)
+          sel <- if (!is.null(prev) && prev %in% unname(choices)) {
+            prev
+          } else if (length(choices) > 0L) {
+            unname(choices[1L])
+          } else {
+            ""
+          }
+          updateSelectizeInput(
+            session,
+            "protein_id",
+            choices = choices,
+            selected = sel,
+            server = TRUE
+          )
+        }
+
+        if ("sample" %in% names(rec)) {
+          samps <- unique(as.character(rec$sample[!is.na(rec$sample) & nzchar(rec$sample)]))
+          if (!isTRUE(single_protein)) {
+            samps <- sort(samps)
+          }
+          prev_s <- isolate(input$sample_filter)
+          sel_s <- if (!is.null(prev_s) && prev_s %in% c("__all__", samps)) prev_s else "__all__"
+          updateSelectInput(
+            session,
+            "sample_filter",
+            choices = c(all_choice, stats::setNames(samps, samps)),
+            selected = sel_s
+          )
+        }
+      })
+    }
+
+    active_protein_raw <- reactive({
+      man <- trimws(as.character(input$manual_uniprot %||% ""))
+      if (nzchar(man)) {
+        return(man)
+      }
+      if ((isTRUE(embedded) || isTRUE(single_protein)) && !is.null(external_protein_r)) {
+        ext_p <- tryCatch(external_protein_r(), error = function(e) "")
+        return(trimws(as.character(ext_p %||% "")))
+      }
+      trimws(as.character(input$protein_id %||% ""))
+    })
+
+    active_sample <- reactive({
+      if (isTRUE(embedded) && !is.null(external_sample_r)) {
+        s <- tryCatch(external_sample_r(), error = function(e) NULL)
+        if (is.null(s) || !nzchar(s) || s %in% c("All Samples", "__all__", all_samples_label)) {
+          return("__all__")
+        }
+        return(as.character(s))
+      }
+      s <- input$sample_filter %||% "__all__"
+      if (!nzchar(s) || s %in% c("All Samples", "__all__", all_samples_label)) "__all__" else s
+    })
+
+    output$embedded_protein_badge <- renderUI({
+      p <- active_protein_raw()
+      if (!nzchar(p)) {
+        has_seq <- isTRUE(single_protein) && length(norm_fasta()) > 0L && nzchar(norm_fasta()[[1L]])
+        tags$div(
+          style = "padding:6px 10px;background:#fff3cd;border:1px solid #ffeeba;border-radius:4px;color:#856404;font-size:12.5px;",
+          if (has_seq) {
+            "Raw sequence (enter UniProt / PDB ID or upload .pdb/.cif)"
+          } else if (isTRUE(single_protein)) {
+            "Paste or fetch a sequence above (or enter UniProt ID)"
+          } else {
+            "Select a protein above (or enter a UniProt ID)"
+          }
+        )
+      } else {
+        tags$div(
+          style = "padding:6px 10px;background:#e8f4f8;border:1px solid #bee5eb;border-radius:4px;color:#0c5460;font-weight:700;font-size:13px;",
+          icon("dna"),
+          " ",
+          p
+        )
+      }
+    })
+
+    # State holding loaded structure or error message
+    struct_state <- reactiveValues(
+      structure = NULL,
+      target_protein = NULL,
+      resolved_accession = NA_character_,
+      error = NULL
+    )
+
+    load_structure_action <- function(frag_override = NULL) {
+      src <- input$structure_source %||% "alphafold"
+      tp <- active_protein_raw()
+      frag <- as.integer(frag_override %||% input$af_fragment %||% 1L)
+      if (is.na(frag) || frag < 1L) frag <- 1L
+
+      struct_state$error <- NULL
+      notif_id <- ns("load_3d_notif")
+      showNotification("Loading 3D protein structure...", id = notif_id, duration = NULL)
+      on.exit(removeNotification(notif_id), add = TRUE)
+
+      res <- tryCatch(
+        {
+          if (identical(src, "upload")) {
+            if (!isTruthy(input$structure_file)) {
+              stop("Please choose a local .pdb or .cif structure file to upload.", call. = FALSE)
+            }
+            st <- load_local_structure(
+              input$structure_file$datapath,
+              original_filename = input$structure_file$name
+            )
+            list(st = st, acc = extract_uniprot_accession(tp))
+          } else if (identical(src, "rcsb")) {
+            pid <- trimws(as.character(input$pdb_id %||% ""))
+            if (!nzchar(pid)) {
+              stop("Please enter a 4-character RCSB PDB ID (e.g. 4ALD).", call. = FALSE)
+            }
+            st <- fetch_rcsb_structure(pid)
+            list(st = st, acc = extract_uniprot_accession(tp))
+          } else {
+            if (!nzchar(tp)) {
+              stop(
+                if (isTRUE(de_novo)) {
+                  "Select a FASTA-mapped protein or type a UniProtKB accession (e.g. P04075)."
+                } else {
+                  "Please select a protein first (or enter a UniProtKB accession)."
+                },
+                call. = FALSE
+              )
+            }
+            lkp <- tryCatch(id_lookup_r(), error = function(e) NULL)
+            acc <- resolve_uniprot_accession(
+              tp,
+              fasta_headers = norm_headers(),
+              id_lookup = lkp,
+              allow_remote = TRUE
+            )
+            if (is.na(acc)) {
+              stop(
+                sprintf(
+                  "Could not resolve '%s' to a UniProtKB accession for AlphaFold DB. Enter a UniProt accession in the override box, use an RCSB PDB ID, or upload a local .pdb/.cif file.",
+                  tp
+                ),
+                call. = FALSE
+              )
+            }
+            st <- fetch_alphafold_structure(acc, fragment = frag)
+            list(st = st, acc = acc)
+          }
+        },
+        error = function(e) list(err = conditionMessage(e))
+      )
+
+      if (!is.null(res$err)) {
+        struct_state$error <- res$err
+        showNotification(res$err, type = "warning", duration = 7)
+      } else {
+        struct_state$structure <- res$st
+        struct_state$target_protein <- tp
+        struct_state$resolved_accession <- res$acc
+        struct_state$error <- NULL
+      }
+    }
+
+    observeEvent(input$load_3d, {
+      load_structure_action()
+    })
+
+    observeEvent(input$af_fragment, {
+      req(struct_state$structure)
+      if (identical(struct_state$structure$source, "alphafold") &&
+          !identical(as.integer(input$af_fragment), as.integer(struct_state$structure$fragment))) {
+        load_structure_action(frag_override = as.integer(input$af_fragment))
+      }
+    }, ignoreInit = TRUE)
+
+    output$fragment_selector_ui <- renderUI({
+      st <- struct_state$structure
+      if (is.null(st) || !identical(st$source, "alphafold") || (st$n_fragments %||% 1L) <= 1L) {
+        return(NULL)
+      }
+      choices <- stats::setNames(
+        seq_len(st$n_fragments),
+        paste0("Fragment F", seq_len(st$n_fragments))
+      )
+      selectInput(
+        ns("af_fragment"),
+        "AlphaFold Fragment (>2700 aa):",
+        choices = choices,
+        selected = st$fragment,
+        width = "100%"
+      )
+    })
+
+    # Reference sequence from uploaded FASTA (when available) for the loaded protein
+    active_ref_sequence <- reactive({
+      st <- struct_state$structure
+      req(st)
+      fs <- norm_fasta()
+      hdrs <- norm_headers()
+      cands <- unique(na.omit(c(struct_state$target_protein, struct_state$resolved_accession, st$accession)))
+      cands <- cands[nzchar(cands)]
+      if (length(fs) > 0L && length(cands) > 0L) {
+        for (cid in cands) {
+          ix <- fasta_index_exact(cid, names(fs))
+          if (is.na(ix) && length(hdrs) == length(fs)) {
+            ix <- fasta_index_exact(cid, hdrs)
+          }
+          if (!is.na(ix)) {
+            return(fs[[ix]])
+          }
+        }
+      }
+      if (isTRUE(single_protein) && length(fs) >= 1L && nzchar(fs[[1L]])) {
+        return(fs[[1L]])
+      }
+      st$sequence
+    })
+
+    # Filter peptides for the currently loaded protein & active sample
+    active_peptides_df <- reactive({
+      st <- struct_state$structure
+      req(st)
+      rec <- tryCatch(records_r(), error = function(e) NULL)
+      if (is.null(rec) || nrow(rec) == 0L) {
+        return(data.frame(
+          peptide = character(0),
+          classification = character(0),
+          count = numeric(0),
+          stringsAsFactors = FALSE
+        ))
+      }
+
+      samp <- active_sample()
+      if (!identical(samp, "__all__") && "sample" %in% names(rec)) {
+        rec <- rec[!is.na(rec$sample) & as.character(rec$sample) == samp, , drop = FALSE]
+      }
+      if (nrow(rec) == 0L) {
+        return(data.frame(
+          peptide = character(0),
+          classification = character(0),
+          count = numeric(0),
+          stringsAsFactors = FALSE
+        ))
+      }
+
+      tp <- struct_state$target_protein %||% ""
+      acc <- struct_state$resolved_accession
+      lkp <- tryCatch(id_lookup_r(), error = function(e) NULL)
+      extra_ids <- character(0)
+      if (!is.null(lkp) && !is.null(names(lkp))) {
+        if (nzchar(tp) && tp %in% names(lkp)) extra_ids <- c(extra_ids, lkp[[tp]])
+        if (!is.na(acc)) extra_ids <- c(extra_ids, names(lkp)[tolower(lkp) == tolower(acc)])
+      }
+      targets <- unique(na.omit(c(tp, acc, st$accession, extra_ids)))
+      targets <- targets[nzchar(targets)]
+
+      has_prot_assignments <- "protein_ids" %in% names(rec) &&
+        any(!is.na(rec$protein_ids) & nzchar(rec$protein_ids))
+
+      sub_rec <- if (isTRUE(single_protein)) {
+        rec
+      } else if (has_prot_assignments && length(targets) > 0L) {
+        hit <- protein_ids_contain_any(rec$protein_ids, targets)
+        if (any(hit)) {
+          rec[hit, , drop = FALSE]
+        } else if (isTRUE(de_novo)) {
+          # In de novo mode, if user manually typed an accession not in their
+          # FASTA (or uploaded a custom structure), scan all filtered peptides!
+          rec
+        } else {
+          rec[FALSE, , drop = FALSE]
+        }
+      } else if (isTRUE(de_novo) || !has_prot_assignments) {
+        rec
+      } else {
+        rec[FALSE, , drop = FALSE]
+      }
+
+      if (nrow(sub_rec) == 0L) {
+        return(data.frame(
+          peptide = character(0),
+          classification = character(0),
+          count = numeric(0),
+          stringsAsFactors = FALSE
+        ))
+      }
+
+      cls <- if ("classification" %in% names(sub_rec)) {
+        as.character(sub_rec$classification)
+      } else if ("protein_ids" %in% names(sub_rec)) {
+        ifelse(
+          !is.na(sub_rec$protein_ids) & grepl(";", sub_rec$protein_ids, fixed = TRUE),
+          "Shared",
+          "Proteotypic"
+        )
+      } else {
+        rep("Proteotypic", nrow(sub_rec))
+      }
+      cls[is.na(cls) | !cls %in% c("Proteotypic", "Shared")] <- "Proteotypic"
+
+      cnt <- if ("count" %in% names(sub_rec)) {
+        suppressWarnings(as.numeric(sub_rec$count))
+      } else {
+        rep(1, nrow(sub_rec))
+      }
+      cnt[is.na(cnt) | cnt <= 0] <- 1
+
+      data.frame(
+        peptide = as.character(sub_rec$peptide),
+        classification = cls,
+        count = cnt,
+        stringsAsFactors = FALSE
+      )
+    })
+
+    coverage_map <- reactive({
+      st <- struct_state$structure
+      req(st)
+      map_peptides_to_structure(
+        structure_obj = st,
+        peptides_df = active_peptides_df(),
+        ref_seq = active_ref_sequence(),
+        il_equivalent = isTRUE(de_novo)
+      )
+    })
+
+    # Status / instruction banner
+    output$status_banner_ui <- renderUI({
+      if (!is.null(struct_state$error)) {
+        return(tags$div(
+          style = "background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #dc2626;color:#991b1b;padding:10px 14px;border-radius:6px;margin-bottom:10px;font-size:13px;",
+          icon("triangle-exclamation"),
+          " ",
+          tags$strong("Structure load failed: "),
+          struct_state$error
+        ))
+      }
+      if (is.null(struct_state$structure)) {
+        return(tags$div(
+          style = "background:#f8fafc;border:1px dashed #cbd5e1;color:#475569;padding:14px;border-radius:6px;margin-bottom:10px;text-align:center;font-size:13px;",
+          icon("cube"),
+          " Select a protein (or enter a UniProt / PDB ID or upload a local ",
+          tags$code(".pdb"), " / ", tags$code(".cif"),
+          " file) and click ",
+          tags$strong("Load 3D Structure"),
+          " to launch the interactive 3D viewer."
+        ))
+      }
+      st <- struct_state$structure
+      ref_s <- active_ref_sequence()
+      notes <- list()
+      if (!is.null(st$isoform_note) && nzchar(st$isoform_note)) {
+        notes[[length(notes) + 1L]] <- st$isoform_note
+      }
+      if (identical(st$source, "alphafold") && (st$n_fragments %||% 1L) > 1L) {
+        notes[[length(notes) + 1L]] <- sprintf(
+          "Large protein (>2,700 aa): displaying AlphaFold fragment F%d of %d (UniProt residues %d–%d).",
+          st$fragment, st$n_fragments, st$uniprot_start, st$uniprot_end
+        )
+      }
+      if (identical(st$source, "alphafold") && !is.null(ref_s) && !is.null(st$sequence) &&
+          nzchar(ref_s) && nzchar(st$sequence) && !identical(ref_s, st$sequence)) {
+        notes[[length(notes) + 1L]] <- sprintf(
+          "Uploaded FASTA sequence length (%d aa) differs from canonical AlphaFold UniProt sequence (%d aa); peptides were aligned dynamically to resolved 3D coordinates.",
+          nchar(ref_s), nchar(st$sequence)
+        )
+      }
+      if (isTRUE(de_novo) && length(norm_fasta()) == 0L) {
+        notes[[length(notes) + 1L]] <- "No proteome FASTA uploaded: peptides are aligned directly to this structure (upload a FASTA in the sidebar to classify Proteotypic vs. Shared across the proteome)."
+      }
+      if (length(notes) == 0L) {
+        return(NULL)
+      }
+      tags$div(
+        style = "background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;color:#92400e;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12.5px;",
+        lapply(notes, function(txt) tags$div(icon("circle-info"), " ", txt))
+      )
+    })
+
+    # Summary strip cards
+    output$summary_strip_ui <- renderUI({
+      st <- struct_state$structure
+      req(st)
+      cm <- coverage_map()
+      src_lbl <- switch(
+        st$source,
+        alphafold = "AlphaFold DB",
+        rcsb = "RCSB PDB",
+        upload = "Local File",
+        st$source
+      )
+      plddt_card <- if (identical(st$source, "alphafold") && is.finite(cm$mean_plddt_all)) {
+        sub_txt <- if (is.finite(cm$mean_plddt_covered)) {
+          sprintf("Covered: %.1f | Uncov: %.1f", cm$mean_plddt_covered, cm$mean_plddt_uncovered %||% NaN)
+        } else {
+          "Per-residue confidence (0–100)"
+        }
+        prot3d_stat_card("Mean pLDDT", sprintf("%.1f", cm$mean_plddt_all), sub_txt)
+      } else {
+        chains <- unique(st$residues$chain)
+        prot3d_stat_card("Chains Resolved", as.character(length(chains)), paste(head(chains, 6), collapse = ", "))
+      }
+
+      tags$div(
+        style = "display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px;",
+        prot3d_stat_card("3D Structure", st$id, src_lbl),
+        prot3d_stat_card(
+          "3D Peptide Coverage",
+          sprintf("%.1f%%", cm$coverage_pct),
+          sprintf("%d / %d resolved residues", cm$n_residues_covered, cm$n_residues_total)
+        ),
+        prot3d_stat_card(
+          "Mapped Peptides",
+          as.character(cm$n_peptides_mapped),
+          sprintf("%d proteotypic | %d shared", cm$n_proteotypic_mapped, cm$n_shared_mapped)
+        ),
+        plddt_card
+      )
+    })
+
+    # Color legend bar
+    output$legend_bar_ui <- renderUI({
+      st <- struct_state$structure
+      req(st)
+      swatch <- function(col, lbl) {
+        tags$span(
+          style = "display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:#334155;",
+          tags$span(style = sprintf("display:inline-block;width:13px;height:13px;border-radius:3px;background:%s;border:1px solid rgba(0,0,0,0.18);", col)),
+          lbl
+        )
+      }
+      items <- list()
+      if (isTRUE(input$show_coverage)) {
+        if (isTRUE(input$split_proteotypic)) {
+          items[[length(items) + 1L]] <- swatch(input$cov_color %||% "#e63946", "Proteotypic (unique) peptides")
+          items[[length(items) + 1L]] <- swatch(input$shared_color %||% "#f4a261", "Shared peptides")
+        } else {
+          items[[length(items) + 1L]] <- swatch(input$cov_color %||% "#e63946", "Identified peptide coverage")
+        }
+      }
+      if (identical(input$base_scheme, "plddt") && identical(st$source, "alphafold")) {
+        items[[length(items) + 1L]] <- swatch("#0053D6", "pLDDT ≥ 90 (Very high)")
+        items[[length(items) + 1L]] <- swatch("#65CBF3", "70–90 (Confident)")
+        items[[length(items) + 1L]] <- swatch("#FFDB13", "50–70 (Low)")
+        items[[length(items) + 1L]] <- swatch("#FF7D45", "< 50 (Disordered)")
+      } else if (identical(input$base_scheme, "uniform") ||
+                 (identical(input$base_scheme, "plddt") && !identical(st$source, "alphafold"))) {
+        items[[length(items) + 1L]] <- swatch("#94a3b8", "Uncovered structure")
+      }
+      if (length(items) == 0L) return(NULL)
+      tags$div(
+        style = "padding:6px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;margin-bottom:6px;",
+        items
+      )
+    })
+
+    output$clicked_residue_ui <- renderUI({
+      sel_lbl <- input$viewer_selection
+      if (is.null(sel_lbl) || !nzchar(sel_lbl)) {
+        return(NULL)
+      }
+      tags$span(
+        style = "padding:4px 9px;background:#eef2ff;border:1px solid #c7d2fe;border-radius:4px;font-size:12px;color:#3730a3;font-family:monospace;",
+        "Clicked: ",
+        sel_lbl
+      )
+    })
+
+    # Helper applying current representations/colors onto an initial NGLVieweR
+    # widget (only runs when structure file changes; subsequent edits use proxy).
+    output$viewer <- NGLVieweR::renderNGLVieweR({
+      st <- struct_state$structure
+      req(st, st$path)
+
+      cm <- isolate(coverage_map())
+      b_repr <- isolate(input$base_repr %||% "cartoon")
+      b_scheme <- isolate(input$base_scheme %||% "plddt")
+      show_cov <- isolate(isTRUE(input$show_coverage))
+      split_p <- isolate(isTRUE(input$split_proteotypic))
+      c_col <- isolate(input$cov_color %||% "#e63946")
+      s_col <- isolate(input$shared_color %||% "#f4a261")
+      show_sc <- isolate(isTRUE(input$show_sidechains))
+      bg <- if (identical(isolate(input$bg_mode), "dark")) "#111827" else "#ffffff"
+      spin_on <- isolate(isTRUE(input$spin))
+
+      cspec <- build_ngl_color_spec(
+        res_df = st$residues,
+        cov_map = cm,
+        base_scheme = b_scheme,
+        show_coverage = show_cov,
+        split_proteotypic = split_p,
+        cov_color = c_col,
+        shared_color = s_col,
+        is_alphafold = identical(st$source, "alphafold")
+      )
+
+      primary_type <- if (identical(b_repr, "cartoon+surface")) "cartoon" else b_repr
+      w <- NGLVieweR::NGLVieweR(data = st$path, format = st$format) |>
+        NGLVieweR::stageParameters(backgroundColor = bg) |>
+        NGLVieweR::setQuality("high") |>
+        NGLVieweR::setSpin(spin_on) |>
+        NGLVieweR::addRepresentation(
+          primary_type,
+          param = list(name = "proteomni_base", color = cspec$base_color)
+        )
+
+      if (identical(b_repr, "cartoon+surface")) {
+        w <- w |>
+          NGLVieweR::addRepresentation(
+            "surface",
+            param = list(
+              name = "proteomni_surface",
+              opacity = 0.22,
+              color = cspec$base_color
+            )
+          )
+      }
+
+      if (length(cspec$overlays) > 0L) {
+        for (ov in cspec$overlays) {
+          w <- w |>
+            NGLVieweR::addRepresentation(
+              primary_type,
+              param = list(
+                name = ov$name,
+                sele = ov$sele,
+                color = ov$color,
+                colorValue = ov$color,
+                scale = 1.15
+              )
+            )
+        }
+      }
+
+      if (show_cov && show_sc && nzchar(cm$sele_all)) {
+        w <- w |>
+          NGLVieweR::addRepresentation(
+            "ball+stick",
+            param = list(
+              name = "proteomni_cov_sidechains",
+              sele = cm$sele_all,
+              colorScheme = "element"
+            )
+          )
+      }
+      w
+    })
+
+    # Live proxy sync: updates coverage overlay, colors, sidechains & representation
+    # IN PLACE without re-rendering the widget or resetting 3D camera zoom/rotation!
+    sync_viewer_layers <- function() {
+      st <- struct_state$structure
+      if (is.null(st)) return()
+      cm <- coverage_map()
+      proxy <- ngl_proxy_safe("viewer", session)
+
+      b_repr <- input$base_repr %||% "cartoon"
+      b_scheme <- input$base_scheme %||% "plddt"
+      show_cov <- isTRUE(input$show_coverage)
+      split_p <- isTRUE(input$split_proteotypic)
+      c_col <- input$cov_color %||% "#e63946"
+      s_col <- input$shared_color %||% "#f4a261"
+      show_sc <- isTRUE(input$show_sidechains)
+
+      cspec <- build_ngl_color_spec(
+        res_df = st$residues,
+        cov_map = cm,
+        base_scheme = b_scheme,
+        show_coverage = show_cov,
+        split_proteotypic = split_p,
+        cov_color = c_col,
+        shared_color = s_col,
+        is_alphafold = identical(st$source, "alphafold")
+      )
+
+      primary_type <- if (identical(b_repr, "cartoon+surface")) "cartoon" else b_repr
+
+      # Replace named layers cleanly via proxy while preserving NGL stage camera
+      for (nm in c(
+        "proteomni_base",
+        "proteomni_surface",
+        "proteomni_cov_overlay_1",
+        "proteomni_cov_overlay_2",
+        "proteomni_cov_sidechains"
+      )) {
+        NGLVieweR::removeSelection(proxy, nm)
+      }
+
+      NGLVieweR::addSelection(
+        proxy,
+        primary_type,
+        param = list(name = "proteomni_base", color = cspec$base_color)
+      )
+
+      if (identical(b_repr, "cartoon+surface")) {
+        NGLVieweR::addSelection(
+          proxy,
+          "surface",
+          param = list(
+            name = "proteomni_surface",
+            opacity = 0.22,
+            color = cspec$base_color
+          )
+        )
+      }
+
+      if (length(cspec$overlays) > 0L) {
+        for (ov in cspec$overlays) {
+          NGLVieweR::addSelection(
+            proxy,
+            primary_type,
+            param = list(
+              name = ov$name,
+              sele = ov$sele,
+              color = ov$color,
+              colorValue = ov$color,
+              scale = 1.15
+            )
+          )
+        }
+      }
+
+      if (show_cov && show_sc && nzchar(cm$sele_all)) {
+        NGLVieweR::addSelection(
+          proxy,
+          "ball+stick",
+          param = list(
+            name = "proteomni_cov_sidechains",
+            sele = cm$sele_all,
+            colorScheme = "element"
+          )
+        )
+      }
+    }
+
+    observeEvent(
+      list(
+        input$show_coverage,
+        input$split_proteotypic,
+        input$cov_color,
+        input$shared_color,
+        input$show_sidechains,
+        input$base_repr,
+        input$base_scheme,
+        coverage_map()
+      ),
+      {
+        req(struct_state$structure)
+        sync_viewer_layers()
+      },
+      ignoreInit = TRUE
+    )
+
+    observeEvent(input$bg_mode, {
+      req(struct_state$structure)
+      bg <- if (identical(input$bg_mode, "dark")) "#111827" else "#ffffff"
+      NGLVieweR::updateStage(ngl_proxy_safe("viewer", session), param = list(backgroundColor = bg))
+    }, ignoreInit = TRUE)
+
+    observeEvent(input$spin, {
+      req(struct_state$structure)
+      NGLVieweR::updateSpin(ngl_proxy_safe("viewer", session), spin = isTRUE(input$spin))
+    }, ignoreInit = TRUE)
+
+    observeEvent(input$reset_view, {
+      req(struct_state$structure)
+      proxy <- ngl_proxy_safe("viewer", session)
+      NGLVieweR::removeSelection(proxy, "proteomni_focused_peptide")
+      NGLVieweR::updateZoomMove(proxy, center = "*", zoom = "*", duration = 400)
+    })
+
+    observeEvent(input$snapshot, {
+      req(struct_state$structure)
+      fname <- sprintf(
+        "%s_3D_coverage.png",
+        gsub("[^A-Za-z0-9_.-]", "_", struct_state$structure$id %||% "protein")
+      )
+      NGLVieweR::snapShot(
+        ngl_proxy_safe("viewer", session),
+        fileName = fname,
+        param = list(antialias = TRUE, trim = FALSE, transparent = FALSE, factor = 2)
+      )
+    })
+
+    # Mapped peptides table below 3D viewer (clicking a row focuses camera!)
+    output$mapped_table_box_ui <- renderUI({
+      st <- struct_state$structure
+      req(st)
+      cm <- coverage_map()
+      tags$details(
+        style = "border:1px solid #e2e8f0;border-radius:8px;padding:10px 14px;background:#ffffff;",
+        tags$summary(
+          style = "cursor:pointer;font-weight:700;color:#1B4965;font-size:13.5px;",
+          sprintf(
+            "Mapped Peptides on 3D Structure (%d segment%s — click a row to focus in 3D)",
+            nrow(cm$mapped_table),
+            ifelse(nrow(cm$mapped_table) == 1L, "", "s")
+          )
+        ),
+        tags$div(
+          style = "margin-top:10px;",
+          DT::dataTableOutput(ns("mapped_peptides_dt"))
+        )
+      )
+    })
+
+    output$mapped_peptides_dt <- DT::renderDataTable({
+      cm <- coverage_map()
+      disp <- cm$mapped_table[, c("Peptide", "Chain", "Start", "End", "Length", "Classification", "Count"), drop = FALSE]
+      DT::datatable(
+        disp,
+        selection = "single",
+        rownames = FALSE,
+        options = list(pageLength = 8, scrollX = TRUE, dom = "ftip")
+      )
+    })
+
+    observeEvent(input$mapped_peptides_dt_rows_selected, {
+      req(struct_state$structure)
+      idx <- input$mapped_peptides_dt_rows_selected
+      cm <- coverage_map()
+      proxy <- ngl_proxy_safe("viewer", session)
+      NGLVieweR::removeSelection(proxy, "proteomni_focused_peptide")
+      if (length(idx) == 1L && idx >= 1L && idx <= nrow(cm$mapped_table)) {
+        sele_str <- cm$mapped_table$ngl_sele[idx]
+        if (nzchar(sele_str)) {
+          NGLVieweR::addSelection(
+            proxy,
+            "ball+stick",
+            param = list(
+              name = "proteomni_focused_peptide",
+              sele = sele_str,
+              colorScheme = "element"
+            )
+          )
+          NGLVieweR::updateZoomMove(proxy, center = sele_str, zoom = sele_str, duration = 500)
+        }
+      }
+    }, ignoreInit = TRUE)
+  })
 }
