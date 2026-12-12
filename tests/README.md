@@ -8,8 +8,8 @@ hand.
 
 | Path | What it is | Runtime |
 |------|------------|---------|
-| `PwrQuant/` | `testthat` unit tests for `mod_PwrQuant.r` | ~25 s |
-| `utils_fasta/` | `testthat` unit tests for `utils_fasta.r` | ~1 s |
+| `PwrQuant/` | `testthat` unit tests for `mod_PwrQuant.r` | ~30 s |
+| `utils_fasta/` | `testthat` unit tests for `utils_fasta.r` | ~8 s |
 | `Sage/` | `testthat` unit tests for `compute_ibaq_sage()` in `mod_Sage.r` | ~1 s |
 | `imputation_strategies_sim.R` | Simulation behind the FDR / power table in the module's *Imputation* documentation | 15-25 min |
 | `test_mdd.R` | Smoke test of the minimum-detectable-difference machinery on the training matrix | ~20 s |
@@ -68,21 +68,22 @@ A passing run ends like this:
 ✔ | F W  S  OK | Context
 ✔ |        149 | contrasts
 ✔ |          8 | cv
-✔ |         12 | id-helpers
-✔ |         59 | imputation
+✔ |        107 | id-helpers [3.6s]
+✔ |         62 | imputation
 ✔ |         21 | ingestion
 ✔ |         19 | limma-pipeline
 ✔ |         16 | missingness
 ✔ |        376 | plot-helpers
 ✔ |         15 | power-helpers
-✔ |         24 | server [22.3s]
+✔ |         77 | sam [1.8s]
+✔ |         51 | server [22.5s]
 ✔ |         22 | simulation
 ✔ |         18 | tmm
 
 ══ Results ══════════════════════════════════════════════════════════════
-Duration: 24.6 s
+Duration: 29.8 s
 
-[ FAIL 0 | WARN 0 | SKIP 0 | PASS 739 ]
+[ FAIL 0 | WARN 0 | SKIP 0 | PASS 941 ]
 ```
 
 How to read it:
@@ -101,10 +102,11 @@ How to read it:
   | `missForest` | missForest imputation |
   | `pcaMethods` | Bayesian PCA imputation |
   | `edgeR` | all of `test-tmm.R` and the TMM pipeline test |
+  | `ggplot2`, `ggtext` | the SAM plot-building test in `test-sam.R` |
   | `shiny`, `shinyjs`, `shinydashboard`, `tidyverse`, `DT`, `data.table` | `test-server.R` |
 
 - **`PASS`** counts expectations, not tests, so it changes whenever tests are
-  added. 739 is the count at the time of writing, with every optional package
+  added. 941 is the count at the time of writing, with every optional package
   installed.
 - The duration depends on the machine. `server` is the slowest context because
   it drives the real upload reactives through `shiny::testServer()`.
@@ -175,18 +177,21 @@ A passing run ends like this:
 ✔ |         44 | digest
 ✔ |         27 | fasta-parsing
 ✔ |         46 | ibaq
+✔ |        114 | protein3d
 ✔ |         99 | seqdigest
 ✔ |        839 | seqprofile
 ✔ |         72 | targetdesign
 
 ══ Results ══════════════════════════════════════════════════════════════
-[ FAIL 0 | WARN 0 | SKIP 0 | PASS 1144 ]
+[ FAIL 0 | WARN 0 | SKIP 0 | PASS 1258 ]
 ```
 
 `FAIL 0`, `WARN 0` and `SKIP 0` are all expected. The `seqprofile` tests need
 the `Peptides` package (pinned in `proteOmni.lock`), plus `shiny`, `plotly`,
 `DT` and `ggplot2` for the module-server and plot tests; they are skipped when
-a package is missing.
+a package is missing. The `protein3d` tests also require `NGLVieweR`,
+`shinydashboard`, `shinyjs`, `colourpicker`, and the packages attached by the
+nine modules checked in the cross-module UI test.
 
 | File | Covers |
 |------|--------|
@@ -194,6 +199,7 @@ a package is missing.
 | `test-digest.R` | `count_theoretical_peptides()` and its agreement with `in_silico_digest()`; `build_theoretical_peptide_counts()`; `protease_regex_from_rule()` for C- and N-terminal cleavage; `classify_peptides()`; `compute_protein_abundance()` (sum and top3) |
 | `test-coverage.R` | `peptide_starts()` and `protein_coverage()` |
 | `test-ibaq.R` | `filter_diann_report()` (each filter on its own, inclusive cutoffs, absent columns) and `compute_ibaq()` (wide and long output, log2, unmatched protein groups, digest settings, error messages, and the regression test for `id_col = "Genes"` / `"Protein.Names"`) |
+| `test-protein3d.R` | 3D protein structure viewer and fast proteome alignment (`utils_fasta.r` + all 9 modules): `I/L`-equivalent `peptide_starts()` and `protein_coverage()`; `build_proteome_index()` / `align_peptides_to_proteome()`; UniProt accession parsing and resolution (`extract_uniprot_accession()`, `resolve_uniprot_accession()`, `protein_ids_contain_any()`, `extract_selectable_proteins()`); pure-R PDB / mmCIF backbone parsing (`parse_pdb_residues()`, `parse_cif_residues()`, `load_local_structure()`) and gap-aware `map_peptides_to_structure()`; `build_ngl_color_spec()` (2-colour proteotypic/shared and 4-band AlphaFold pLDDT schemes); `Protein3D_server()` via `testServer` (including `I/L`-equivalent *de novo* mapping and sample filtering); cross-module UI construction across all 9 modules plus `proteOmni.r` syntax check; and `SeqProfile_server()` / `TargetDesign_server()` 3D reactives |
 | `test-seqprofile.R` | Sequence profiling across all 22 registered algorithms (4 categories: *Physicochemical*, *Structural / Membrane*, *Disorder / Aggregation*, *Immunogenicity / Epitopes*): `clean_protein_sequence()`, `seqprofile_windows()` (centred and anchor-offset windows), `extract_profile_regions()` (`above`/`below` and strict vs. inclusive thresholds), `run_seq_profile()` data contract, non-canonical residue masking and classed errors; terminal-free polypeptide `score_charge_density()` across 4 $\text{p}K_a$ scales and Das-Pappu `score_charge_pattern()` (`FCR`, `NCPR`, charge asymmetry, R1–R5 states); RP-LC C18 retention (`Cowan3.4`, `Cowan7.5`, `Wilson`, `BullBreese`); 3-table neighbor-conditioned Karplus-Schulz (`KARP850101`–`03`), 4-state Deléage-Roux (`DELR870101`–`04`), Chou-Fasman 4-position bend matrix ($p_t \times 10^4$) and 1D $P_t$, Lupas COILS heptad probability (`Epepcoil.dat` + 7-spoke heptad wheel), Eisenberg hydrophobic moment and Schiffer-Edmundson helical wheel, TopPred trapezoidal TM hydropathy (peak-anchored positive-inside `K+R` flanks, hairpin splitting, Wimley-White scales), von Heijne eukaryotic signal-peptide cleavage PWM (`Esig.euk`), Emini surface probability; FoldIndex, Campen `TOP-IDP`, SEG Shannon entropy, `AGGRESCAN` $a_4v$ hotspots, and Boman binding potential; full 5-component Jameson-Wolf (with $\pm 4$-aa peak broadening), adaptive Kolaskar-Tongaonkar (`min_region_len = 6`), and Calis MHC-I immunogenicity (pre-validated masks and top $L$-mer annotations); `[1, N]` x-axis alignment in `plot_seq_profile()`, `seqprofile_consensus_regions()`, and `SeqProfile_server()` (including `Below_Threshold` column naming and UniProt FASTA parsing) |
 | `test-seqdigest.R` | In silico digestion of one sequence (Digestion tab of SeqProfile): `seqprofile_mono_mass()` against known values and `Peptides::mw()`; `run_seq_digest()` for each preset enzyme and for custom rules (C- or N-terminal cleavage, blocking residues), missed cleavages, coverage within the length limits, the 2+ / 3+ m/z filter, carbamidomethyl Cys and oxidised Met, edge cases and classed errors; `seqprofile_fragment_ions()` (b/y values, complementary pairs, 2+ fragments, modifications) and `plot_fragment_spectrum()`; `seqprofile_coverage_map()`; and `SeqProfile_server()` (digests only on **Digest**, spectrum of the clicked peptide) |
 | `test-targetdesign.R` | Targeted proteomics assay design (`mod_TargetDesign.r` + `utils_fasta.r`): `digest_proteome_fasta()`, `classify_targeted_proteotypicity()` (intra-sequence and FASTA proteotypicity with isobaric `Ile = Leu`), `select_targeted_transitions()` (active `2+`/`3+` precursor filtering, proline-effect + `m/z` ranking, `2+`-on-`2+` chemical noise warning) and `plot_targeted_spectrum()`, `evaluate_targeted_candidates()` (CPTAC / PMC4830481 Tier 1–3 rules, ragged ends, chemical liabilities, non-canonical residues), `build_targeted_transition_list()` (Light and optional Heavy SIS `+8.014199 Da` Lys / `+10.008269 Da` Arg pairs), and `TargetDesign_server()` (including noise badge and Heavy SIS Skyline export) |
