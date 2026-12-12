@@ -32,11 +32,12 @@
    - [MaxQuant](#8-maxquant--maxquant--dda)
    - [SeqProfile](#9-seqprofile--sequence-profiling)
    - [TargetDesign](#10-targetdesign--targeted-proteomics-srm--mrm--prm)
-6. [Input File Reference](#input-file-reference)
-7. [PwrQuant — Analytical Pipeline](#pwrquant--analytical-pipeline)
-8. [Session Logging](#session-logging)
-9. [Troubleshooting](#troubleshooting)
-10. [Citation](#citation)
+6. [Interactive 3D Protein Structure & Peptide Coverage Viewer](#interactive-3d-protein-structure--peptide-coverage-viewer)
+7. [Input File Reference](#input-file-reference)
+8. [PwrQuant — Analytical Pipeline](#pwrquant--analytical-pipeline)
+9. [Session Logging](#session-logging)
+10. [Troubleshooting](#troubleshooting)
+11. [Citation](#citation)
 
 ---
 
@@ -46,6 +47,7 @@
 - **Deep QC Insights** — Generate detailed metrics including protease fingerprints, sequence logos, mass accuracy (ppm), retention time prediction errors, charge state and peptide length distributions, missed cleavages, GRAVY index, and isoelectric point (pI) profiles.
 - **Interactive Visualization** — Explore 3D QuantUMS score distributions, interactive PCA plots, sample correlation matrices, cosine/Euclidean/Jaccard similarity heatmaps, and annotated MS/MS fragmentation spectra directly in the browser.
 - **Peptide-to-Protein Mapping** — Map identified peptides onto user-provided FASTA sequences with a colour-coded protein sequence viewer.
+- **Interactive 3D Protein Structure & Peptide Coverage Viewer** — Inspect any protein selected from analyzed data (or entered via UniProt accession / sequence) in an interactive WebGL 3D viewer powered by `NGLVieweR`, available across all seven search engine modules plus SeqProfile and TargetDesign. Automatically fetches predicted structures from the AlphaFold Protein Structure Database (with RCSB PDB ID and local `.pdb`/`.cif` upload fallbacks) and toggles identified, *de novo* (`I/L`-equivalent), digested, or surrogate candidate peptide coverage in place (single-colour or proteotypic vs. shared two-colour mode) without resetting the 3D camera.
 - **Sequence Profiling & *In Silico* Digestion** — Paste or fetch any protein or peptide sequence to run 22 sliding-window biophysical, structural, disorder/aggregation, and immunological profiles (charge density, Das-Pappu FCR/NCPR charge patterning, hydropathy, hydrophilicity, RP-LC C18 retention, 3-table Karplus-Schulz flexibility, Deléage-Roux 4-state secondary structure, Chou-Fasman positional beta-turns, Lupas COILS coiled-coils, Eisenberg amphiphilicity, von Heijne TopPred transmembrane helices and eukaryotic signal-peptide cleavage PWM, Emini surface accessibility, FoldIndex and Campen TOP-IDP disorder, SEG Shannon low-complexity, AGGRESCAN aggregation hotspots, Boman protein-binding potential, 5-component Jameson-Wolf and adaptive Kolaskar-Tongaonkar B-cell antigenicity, and Calis MHC-I T-cell immunogenicity), or digest it with 10 preset protease rules (or a custom rule) to inspect theoretical peptides, reachable LC-MS sequence coverage, and theoretical b/y spectra.
 - **Targeted Proteomics Assay Design (SRM / MRM / PRM)** — Rank surrogate peptide candidates and product-ion transitions from a pasted or UniProt-fetched protein sequence following CPTAC / Hoofnagle et al. (2016) guidelines, verify proteome-wide proteotypicity against an uploaded FASTA (*in silico* digestion with optional isobaric Ile/Leu equivalence), and export Skyline-ready transition lists.
 - **Differential Abundance Analysis** — Full limma-based workflow (or the permutation-based SAM of Tusher et al. 2001 as an alternative test) with normalization (limma between-array methods or edgeR TMM), batch correction (ComBat/SVA), flexible missing value imputation (KNN, MinProb, BPCA or missForest), MA plots, volcano plots, and a simulation-based prospective power analysis.
@@ -85,7 +87,7 @@ proteOmni auto-installs all required packages on first launch via the `bootstrap
 
 The direct dependencies are listed below; `proteOmni.lock` also pins everything they depend on.
 
-**CRAN packages:** `shiny`, `shinydashboard`, `shinyjs`, `fresh`, `tidyverse`, `tidytext`, `janitor`, `ggpointdensity`, `ggtext`, `ggrepel`, `ggseqlogo`, `ggsci`, `plotly`, `viridis`, `RColorBrewer`, `ggfortify`, `seqinr`, `zip`, `DT`, `colourpicker`, `R6`, `gridExtra`, `scales`, `lavaan`, `naniar`, `patchwork`, `missForest`, `data.table`, `GGally`, `arrow`, `Peptides`, `httr`, `jsonlite`, `BiocManager`
+**CRAN packages:** `shiny`, `shinydashboard`, `shinyjs`, `fresh`, `tidyverse`, `tidytext`, `janitor`, `ggpointdensity`, `ggtext`, `ggrepel`, `ggseqlogo`, `ggsci`, `plotly`, `viridis`, `RColorBrewer`, `ggfortify`, `seqinr`, `zip`, `DT`, `colourpicker`, `R6`, `gridExtra`, `scales`, `lavaan`, `naniar`, `patchwork`, `missForest`, `data.table`, `GGally`, `arrow`, `Peptides`, `httr`, `jsonlite`, `NGLVieweR`, `BiocManager`
 
 **Bioconductor packages:** `limma`, `edgeR`, `Biostrings`, `sva`, `impute`, `pcaMethods`, `ComplexHeatmap`, `clusterProfiler`, `enrichplot`, `AnnotationDbi`, `STRINGdb`, `mixOmics`, `org.Hs.eg.db`
 
@@ -161,6 +163,8 @@ proteOmni/
 │   ├── mod_SeqProfile.r         # SeqProfile module (sequence profiles + in silico digestion)
 │   ├── mod_TargetDesign.r       # TargetDesign module (SRM / MRM / PRM peptide & transition design)
 │   ├── utils_fasta.r            # Shared FASTA parsing / digestion + reusable FASTA sidebar submodule
+│   │                            #   + reusable NGLVieweR 3D protein structure & peptide coverage viewer
+│   │                            #   + fast I/L-equivalent proteome k-mer aligner
 │   │                            #   + SeqProfile & TargetDesign backends (profiling algorithms,
 │   │                            #   digestion, proteotypicity, SRM/MRM/PRM scoring & transitions)
 │   └── mod_TEMPLATE.r           # Template for adding new modules
@@ -172,9 +176,9 @@ proteOmni/
 │   │   └── test-*.R             # cv, id-helpers, imputation, ingestion, limma-pipeline,
 │   │                            #   missingness, plot-helpers, power-helpers, server,
 │   │                            #   simulation, tmm
-│   ├── utils_fasta/             # testthat unit tests for utils_fasta.r, including SeqProfile
-│   │                            #   and TargetDesign (test-seqprofile.R, test-seqdigest.R,
-│   │                            #   test-targetdesign.R)
+│   ├── utils_fasta/             # testthat unit tests for utils_fasta.r, including 3D viewer,
+│   │                            #   SeqProfile, and TargetDesign (test-protein3d.R,
+│   │                            #   test-seqprofile.R, test-seqdigest.R, test-targetdesign.R)
 │   ├── Sage/                    # testthat unit tests for the Sage iBAQ calculation
 │   ├── imputation_strategies_sim.R  # Simulation behind the imputation FDR / power table
 │   ├── test_mdd.R               # Smoke test of the MDD machinery on a real matrix
@@ -212,7 +216,7 @@ Visual QC for FragPipe DDA results. Point the module at the folder containing th
 |---|---|
 | **PSM Viewer** | Single-plot builder with 21 graphics: protease fingerprint, N/C-termini sequence logos, m/z over RT, mass error (ppm), peptide length, GRAVY, pI, charge state, missed cleavages, uniqueness, Hyperscore, Next Score, PeptideProphet probability, Expectation, assigned modifications, top-20 proteins, N:C-terminus matrix, cysteine counts, AA frequency vs FASTA, and peptide yield vs. FDR |
 | **MS/MS Spectrum Viewer** | Annotated b/y fragment ion spectrum for any selected PSM with colour-coded ion series (PDF download), plus a tidy fragment-ion table |
-| **Protein Viewer** | Protein-level plots from `combined_protein.tsv` (coverage, organisms, protein existence, protein/top-peptide probability, total peptides, razor spectral count and intensity, MaxLFQ distribution, top-20 by MaxLFQ or spectral count) and a colour-coded **Sequence Coverage View** mapping peptides onto FASTA sequences |
+| **Protein Viewer** | Protein-level plots from `combined_protein.tsv` (coverage, organisms, protein existence, protein/top-peptide probability, total peptides, razor spectral count and intensity, MaxLFQ distribution, top-20 by MaxLFQ or spectral count), a colour-coded 1D **Sequence Coverage View** mapping peptides onto FASTA sequences, and an embedded interactive **3D Protein Structure & Peptide Coverage** viewer synced to the selected protein |
 | **Modification Diagnostic** | RT-shift profile of modified vs. unmodified peptide pairs (adjustable RT tolerance) with a paired-peptide table |
 | **Similarity & Distance** | Pairwise sample scatterplot matrix (`GGally::ggpairs`), cosine similarity, Euclidean distance, and Jaccard similarity heatmaps |
 | **iBAQ** | Intensity-based absolute quantification (summed peptide intensity / number of theoretical tryptic peptides) from the `peptide.tsv` found next to each `psm.tsv`. Controls box on top: peptide length window, missed cleavages and enzyme rule (defaults read from `fragger.params` in the loaded folder, editable), unique-peptides-only, exclude contaminants, log₂ export. Per-sample distribution, ranked abundance, most abundant proteins (relative iBAQ), and a protein × sample table with TSV download. Uses the sidebar FASTA when uploaded, otherwise the `protein.fas` files in the FragPipe folder |
@@ -231,7 +235,7 @@ Diagnostics for DIA-NN `report.parquet` files. Optionally accepts a FASTA file (
 |---|---|
 | **QC Filters & Distributions** | Single-plot builder with 15 graphics: XIC reconstruction, ion density (m/z vs RT), RT prediction error, charge state, peptide length, peptides and proteins per sample, cysteine counts, sparsity profile, missing values vs. median abundance, abundance before/after MAD normalization, missed cleavage sites, MS1 profile correlation, QuantUMS score distributions (interactive 3D Plotly), gene quantity distribution |
 | **Interactive Viewer** | Sample correlation heatmap (Plotly), cosine/Euclidean/Jaccard similarity matrices, PCA, full pairwise sample correlation matrix (`ggpairs`), and exploratory factor analysis (EFA); all plots downloadable as a ZIP |
-| **Peptide Mapping** | Colour-coded protein sequence coverage view (per protein and sample), amino acid frequencies, proteotypic vs. shared peptide counts and proportions, and a peptide mapping summary table — requires a FASTA file |
+| **Peptide Mapping** | Colour-coded 1D protein sequence coverage view (per protein and sample, requires FASTA) with an embedded interactive **3D Protein Structure & Peptide Coverage** viewer right below it (synced to the selected protein and sample; fetches AlphaFold DB / RCSB PDB structures even without a FASTA), amino acid frequencies, proteotypic vs. shared peptide counts and proportions, and a peptide mapping summary table |
 | **Protease Specificity** | Schechter–Berger P4–P4' sequence logos, for all runs combined and per run — requires a FASTA file |
 | **Modification Diagnostic** | RT-shift profile of modified vs. unmodified peptides (adjustable RT tolerance and number of peptides shown) with a diagnostic table |
 | **iBAQ** | Intensity-based absolute quantification (summed precursor intensity / number of theoretical tryptic peptides) from the same report and FASTA. Controls box on top: precursor intensity column, peptide length window, missed cleavages, proteotypic-only, log₂ export. Per-sample distribution, ranked abundance, most abundant proteins (relative iBAQ), and a protein × sample table with TSV download — requires a FASTA file |
@@ -269,7 +273,7 @@ The **Statistics** selector in the sidebar switches between **limma** (default) 
 
 **Observation:** Starting from July 2026, Casanovo have a dedicated GUI built in Java language. Please, use the [CasanovoGUI app](https://github.com/Noble-Lab/CasanovoGUI).
 
-Visualiser for [Casanovo](https://github.com/Noble-Lab/casanovo) *de novo* sequencing output. Loads all `.mztab` files from a user-specified directory. Sidebar filters: Casanovo score, mean per-amino-acid score, RT tolerance for the modification diagnostic, plot colour, and N/C-terminus logo widths.
+Visualiser for [Casanovo](https://github.com/Noble-Lab/casanovo) *de novo* sequencing output. Loads all `.mztab` files from a user-specified directory. Sidebar filters: Casanovo score, mean per-amino-acid score, RT tolerance for the modification diagnostic, plot colour, N/C-terminus logo widths, and optional FASTA upload (using a fast `I/L`-equivalent proteome k-mer aligner over distinct filtered peptides).
 
 **Tabs:**
 
@@ -277,12 +281,13 @@ Visualiser for [Casanovo](https://github.com/Noble-Lab/casanovo) *de novo* seque
 |---|---|
 | **Interactive Plot Viewer** | Run metadata and ingest summary, plus a single-plot builder with 19 graphics: score and mean AA-score distributions, peptide length, charge state, m/z error, score vs. mean AA score, retained PSMs vs. score threshold (elbow), RT vs. m/z error, RT vs. PSM count, modifications summary, modified vs. unmodified PSMs, GRAVY, pI, median score by peptide length, m/z error vs. score, amino acid frequencies, N/C-terminus sequence logos, N:C-terminus co-occurrence probability |
 | **PSM Table** | Filtered PSM table |
+| **3D Protein Viewer** | Interactive 3D protein structure viewer with `I/L`-equivalent *de novo* peptide coverage highlighting (select a FASTA-mapped protein or type any UniProtKB accession directly; AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif` upload) |
 
 ---
 
 ### 5. InstaNovo — *de novo*
 
-Visualiser for [InstaNovo](https://github.com/instadeepai/InstaNovo) *de novo* sequencing results. Loads all `.csv` result files from a user-specified directory; optionally maps predicted peptides to a protein FASTA uploaded in the module sidebar. Sidebar filters: score (`log_probs`), RT tolerance, plot colour, N/C-terminus logo widths, and optional FASTA mapping.
+Visualiser for [InstaNovo](https://github.com/instadeepai/InstaNovo) *de novo* sequencing results. Loads all `.csv` result files from a user-specified directory; optionally maps predicted peptides to a protein FASTA uploaded in the module sidebar using a fast `I/L`-equivalent proteome k-mer aligner. Sidebar filters: score (`log_probs`), RT tolerance, plot colour, N/C-terminus logo widths, and optional FASTA mapping.
 
 **Tabs:**
 
@@ -291,6 +296,7 @@ Visualiser for [InstaNovo](https://github.com/instadeepai/InstaNovo) *de novo* s
 | **Interactive Plot Viewer** | Single-plot builder with 12 graphics: score distribution, peptide length, charge state, mass error (ppm), retained PSMs vs. score threshold, median score by peptide length, ppm error vs. score, GRAVY index, pI distribution, amino acid frequencies, N/C-terminus sequence logos |
 | **PSM Table** | Filtered PSM table |
 | **Modification Diagnostic** | RT-shift profile of modified vs. unmodified peptides with a diagnostic table |
+| **3D Protein Viewer** | Interactive 3D protein structure viewer with `I/L`-equivalent *de novo* peptide coverage highlighting (select a FASTA-mapped protein or type any UniProtKB accession directly; AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif` upload) |
 
 ---
 
@@ -304,6 +310,7 @@ Aggregates and explores EncyclopeDIA DIA results. Automatically discovers `*.enc
 |---|---|
 | **Interactive Plot Viewer** | Single-plot builder with 17 graphics across Identifications & FDR (identifications per file, score, PEP, q-value, peptide yield vs. FDR), Peptide Properties (charge state, modifications, peptide length, GRAVY index, virtual 2D gel pI vs. MW, amino acid frequencies), and Feature Metrics from `*.features.txt` (precursor *m/z* vs. RT, ΔRT, MS1 & MS2 mass error, missed cleavages, feature scores, isotope dot product) |
 | **Data Table** | Aggregated and filtered results table |
+| **3D Protein Viewer** | Interactive 3D protein structure viewer with peptide coverage highlighting (AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif` upload) |
 
 ---
 
@@ -318,6 +325,7 @@ QC dashboard for [Sage](https://github.com/lazear/sage) search engine results. A
 | **Interactive Plot Viewer** | Single-plot builder with 15 graphics: number of PSMs, proteins & peptides by file, Sage discriminant score (LDA), charge state density, peptide length density, missed cleavages, GRAVY index, pI distribution, RT vs. mass error (Da), fragment error (ppm), RT vs. precursor error (ppm), precursor mass error density, peptide vs. protein q-value, peptide vs. spectrum q-value, peptide yield vs. FDR |
 | **Modification Diagnostic** | RT-shift profile of modified vs. unmodified peptides (per sample, adjustable top-N) with a diagnostic table |
 | **iBAQ** | Intensity-based absolute quantification (summed intensity of peptides unique to a protein / number of theoretical peptides) from `lfq.parquet`. Controls box on top: protein FASTA upload, peptide length window, missed cleavages and enzyme rule (defaults read from `results.json` next to the results, editable), exclude contaminants, log₂ export. Per-sample distribution, ranked abundance, most abundant proteins (relative iBAQ), and a protein × sample table with TSV download — requires the search FASTA |
+| **3D Protein Viewer** | Interactive 3D protein structure viewer with per-sample peptide coverage highlighting (AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif` upload) |
 
 ---
 
@@ -338,12 +346,13 @@ Each QC tab (Evidence, Peptides, MS/MS Scans) has its own plot selector, plot bu
 | **Evidence Data** | Filtered `evidence.txt` table |
 | **Peptides Summary** | Peptide-level summary table |
 | **Modification Diagnostic** | RT-shift profile of modified vs. unmodified peptides (adjustable RT tolerance) with a diagnostic table |
+| **3D Protein Viewer** | Interactive 3D protein structure viewer with per-experiment peptide coverage highlighting from `peptides.txt` / `evidence.txt` (AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif` upload; optional sidebar FASTA for custom constructs) |
 
 ---
 
 ### 9. SeqProfile — *sequence profiling*
 
-Tools for a single protein or peptide sequence; no input file is needed. Paste a raw or FASTA-formatted sequence (or load the built-in example) in the **Sequence** box at the top, or type a UniProtKB accession (e.g. `Q07730`) and click **Fetch from UniProt** to load the canonical FASTA entry, header with protein name included, from `rest.uniprot.org/uniprotkb/{accession}.fasta` (needs internet access). The box shows the sequence length and warns about non-canonical or unsupported characters as you type. If several FASTA entries are pasted, only the first is used. The sequence is shared by two tabs: **Prediction Algorithms** (sliding-window profiles) and **In Silico Digestion** (theoretical peptides, sequence coverage and b/y spectra). Nothing is computed until **Predict** or **Digest** is clicked. All controls are in the main panel, so the module has no sidebar controls.
+Tools for a single protein or peptide sequence; no input file is needed. Paste a raw or FASTA-formatted sequence (or load the built-in example) in the **Sequence** box at the top, or type a UniProtKB accession (e.g. `Q07730`) and click **Fetch from UniProt** to load the canonical FASTA entry, header with protein name included, from `rest.uniprot.org/uniprotkb/{accession}.fasta` (needs internet access). The box shows the sequence length and warns about non-canonical or unsupported characters as you type. If several FASTA entries are pasted, only the first is used. The sequence is shared by three tabs: **Prediction Algorithms** (sliding-window profiles), **In Silico Digestion** (theoretical peptides, sequence coverage and b/y spectra), and **3D Protein Viewer** (interactive 3D structure with *in silico* digested peptide coverage). Nothing is computed until **Predict**, **Digest**, or **Load 3D Structure** is clicked. All controls are in the main panel, so the module has no sidebar controls.
 
 #### Prediction Algorithms tab
 
@@ -428,6 +437,10 @@ A complete digest always covers the whole sequence, so coverage counts only the 
 | **Theoretical Peptides** | One row per peptide: start, end, sequence, length, monoisotopic mass, m/z at 1+, 2+ and 3+, missed cleavages and whether it counts for coverage, with copy / CSV / Excel export |
 | **Theoretical b/y Spectrum** | Interactive b/y fragment ion spectrum (1+ or 2+ fragments) of the peptide clicked in the table, with the selected modifications applied; all ions are drawn at the same height because no intensities are predicted |
 
+#### 3D Protein Viewer tab
+
+Interactive 3D view (`NGLVieweR`) for the active sequence in the top **Sequence** box. Automatically extracts the UniProtKB accession from the FASTA header or UniProt accession field for AlphaFold DB lookup (with RCSB PDB ID and local `.pdb`/`.cif` upload fallbacks, including for raw headerless sequences), and highlights the counted in-range *in silico* digested peptides directly on the 3D structure.
+
 ---
 
 ### 10. TargetDesign — *Targeted Proteomics (SRM / MRM / PRM)*
@@ -454,7 +467,20 @@ Each digested peptide starts at **100 points** (`evaluate_targeted_candidates()`
 | **Assay Design Summary & Candidate Coverage Map** | Summary strip (enzyme, total digested peptides, Tier 1 / Tier 2 / Tier 3 counts, best score, proteotypicity source) and a colour-coded sequence map highlighting Tier 1 (green) and Tier 2 (amber) surrogate coverage across the protein |
 | **Surrogate Peptide Candidates (SRM / MRM / PRM)** | Ranked table filterable by *Tier 1–2*, *Tier 1 only*, or *All digested peptides*, reporting `Rank`, `Tier`, `Score`, flanked peptide (`P1.SEQ.P1'`), coordinates, length, `m/z (2+)`, `m/z (3+)`, `GRAVY`, `Proteotypicity`, mapped FASTA accessions, `y > m/z(2+)` count, top recommended transitions, and rationale flags |
 | **Transition Explorer (Precursor → Product Ions)** | Interactive Plotly fragment spectrum for the clicked (or top-ranked) candidate highlighting recommended `y`-ion transitions (`y3+` above `[M+2H]2+`, prioritizing proline-enhanced `X-P` cleavages) alongside other `y`- and `b`-ions, paired with a product-ion table and collapsible CPTAC / PMC4830481 rules reference |
+| **3D Protein Viewer** | Dedicated tab alongside *Assay Design & Transitions* rendering the target protein's 3D structure (AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif`) with surrogate candidate peptide coverage synced to the active tier filter (`Tier 1`, `Tier 2`, `Tier 3`), plus two-colour proteotypic vs. shared highlighting verified against the background proteome FASTA |
 | **Sidebar Exports** | **Candidate Table (.tsv)** (currently filtered candidate table) and **Skyline Transitions (.tsv)** (Skyline-compatible transition list for Tier 1–2 candidates with precursor/product charges, modified sequences `C[+57.0215]` / `M[+15.9949]`, and `m/z` values) |
+
+---
+
+## Interactive 3D Protein Structure & Peptide Coverage Viewer
+
+Implemented as a shared backend and Shiny submodule (`Protein3D_ui()` / `Protein3D_server()`) in `modules/utils_fasta.r` powered by **`NGLVieweR`** (`NGL.js`), the 3D viewer is embedded directly inside the existing protein views of **PSManalyst** and **QC4DIANN** (below their 1D sequence coverage panels) and provided as a dedicated **3D Protein Viewer** tab in **MaxQuant**, **Sage**, **EncyclopeDIA**, **InstaNovo**, **Casanovo**, **SeqProfile**, and **TargetDesign**.
+
+**Key capabilities:**
+- **Three structure sources:** Automatic **AlphaFold Protein Structure Database** lookup by UniProtKB accession (with session caching, isoform resolution, and `> 2,700 aa` fragment selection), **RCSB PDB** lookup by 4-character PDB ID (`.cif`), and **local `.pdb` / `.cif` / `.mmcif` file upload** for offline use or custom constructs.
+- **Live peptide coverage overlay (no camera reset):** Uses `NGLVieweR` proxy updates to toggle **Display peptide coverage** on/off in place, switch between a **single user-selectable colour** and **two-colour proteotypic (unique) vs. shared** highlighting, toggle covered-region sidechain ball+stick display, and adjust representations (*Cartoon*, *Cartoon + Surface*, *Backbone*, *Licorice*), base colouring (*AlphaFold 4-band pLDDT Confidence*, *Uniform Slate*, *Chain ID*, *Secondary Structure*, *N-to-C Rainbow*), light/dark stage, spin, camera reset, and high-resolution PNG snapshot export.
+- **Coordinate-accurate multi-chain & *de novo* mapping:** Maps peptides onto canonical AlphaFold coordinates, multi-chain / gapped / author-numbered experimental PDBs (via pure-R `.pdb`/`.cif` parsing and `Biostrings` local alignment), and supports fast vectorized **`I/L`-equivalent** proteome alignment (`build_proteome_index()` / `align_peptides_to_proteome()`) plus direct UniProt accession mapping for *de novo* engines (**Casanovo** and **InstaNovo**).
+- **Interactive mapped-peptide table:** Lists every mapped peptide segment (`Chain`, `Start`, `End`, `Length`, `Classification`, `Count`); clicking a row focuses and zooms the 3D camera onto that peptide.
 
 ---
 
@@ -462,16 +488,16 @@ Each digested peptide starts at **100 points** (`evaluate_targeted_candidates()`
 
 | Module | Required files | Optional |
 |---|---|---|
-| **PSManalyst** | Directory path containing `psm.tsv` files, `combined_protein.tsv` (upload) | FASTA file (module sidebar) |
-| **QC4DIANN** | `report.parquet` (DIA-NN output) | FASTA file (module sidebar) |
+| **PSManalyst** | Directory path containing `psm.tsv` files, `combined_protein.tsv` (upload) | FASTA file (module sidebar); local `.pdb`/`.cif` structure (3D viewer) |
+| **QC4DIANN** | `report.parquet` (DIA-NN output) | FASTA file (module sidebar); local `.pdb`/`.cif` structure (3D viewer) |
 | **PwrQuant** | Protein abundance matrix (`.tsv` / `.txt` / `.csv`, proteins × samples) | — |
-| **Casanovo** | Directory path containing `.mztab` files | — |
-| **InstaNovo** | Directory path containing InstaNovo `.csv` result files | FASTA file (module sidebar) |
-| **EncyclopeDIA** | Directory path containing `*.encyclopedia2.txt`, `*.encyclopedia.txt`, and/or `*.mzML.features.txt` (`*.features.txt`) files | FASTA file (module sidebar) |
-| **Sage** | `results.sage.tsv` or `results.sage.parquet` | FASTA file (iBAQ tab, or auto-read from `results.json`) |
-| **MaxQuant** | Path to the MaxQuant `combined` directory (`txt/` subfolder is located automatically) | — |
-| **SeqProfile** | None; a protein or peptide sequence (raw or FASTA) pasted into the module | — |
-| **TargetDesign** | None; a target protein sequence (raw, FASTA, or UniProt accession) | Background proteome FASTA (proteotypicity check) |
+| **Casanovo** | Directory path containing `.mztab` files | FASTA file (module sidebar, `I/L`-equivalent mapping); local `.pdb`/`.cif` structure (3D viewer) |
+| **InstaNovo** | Directory path containing InstaNovo `.csv` result files | FASTA file (module sidebar, `I/L`-equivalent mapping); local `.pdb`/`.cif` structure (3D viewer) |
+| **EncyclopeDIA** | Directory path containing `*.encyclopedia2.txt`, `*.encyclopedia.txt`, and/or `*.mzML.features.txt` (`*.features.txt`) files | FASTA file (module sidebar); local `.pdb`/`.cif` structure (3D viewer) |
+| **Sage** | `results.sage.tsv` or `results.sage.parquet` | FASTA file (iBAQ tab, or auto-read from `results.json`); local `.pdb`/`.cif` structure (3D viewer) |
+| **MaxQuant** | Path to the MaxQuant `combined` directory (`txt/` subfolder is located automatically) | FASTA file (module sidebar); local `.pdb`/`.cif` structure (3D viewer) |
+| **SeqProfile** | None; a protein or peptide sequence (raw or FASTA) pasted into the module | Local `.pdb`/`.cif` structure (3D viewer) |
+| **TargetDesign** | None; a target protein sequence (raw, FASTA, or UniProt accession) | Background proteome FASTA (proteotypicity check); local `.pdb`/`.cif` structure (3D viewer) |
 
 ### PwrQuant abundance matrix format
 
