@@ -345,7 +345,8 @@ QC4DIANN_ui <- function(id) {
               )
             )
           ),
-          uiOutput(ns("protein_coverage_plot_ui"))
+          uiOutput(ns("protein_coverage_plot_ui")),
+          Protein3D_ui(ns("prot3d"), embedded = TRUE)
         )),
         fluidRow(box(
           title = "Amino Acid Frequencies (Expected vs Identified)",
@@ -1809,21 +1810,23 @@ plot15_obj <- reactive({
     # E. PROTEIN COVERAGE
     # ════════════════════════════════════════════════════════════════════════
     observe({
-      req(data(), input$fasta_file)
+      req(data())
       tryCatch(
         {
           d <- as.data.frame(data())
-          identified_proteins <- unique(unlist(strsplit(d$Protein.Ids, ";")))
-          first_parts <- sapply(identified_proteins, function(x) {
-            p <- strsplit(x, "\\|")[[1]]
-            if (length(p) >= 2) p[2] else p[1]
-          })
-          valid_proteins <- first_parts[!is.na(first_parts)]
+          identified_proteins <- unique(unlist(strsplit(as.character(d$Protein.Ids), ";", fixed = TRUE)))
+          first_parts <- vapply(
+            strsplit(trimws(identified_proteins), "|", fixed = TRUE),
+            function(p) if (length(p) >= 2L && grepl("(^|_)(sp|tr)$", p[1L])) p[2L] else p[1L],
+            character(1),
+            USE.NAMES = FALSE
+          )
+          valid_proteins <- first_parts[!is.na(first_parts) & nzchar(first_parts)]
           if (length(valid_proteins) > 0) {
             updateSelectizeInput(
               session,
               "selected_protein",
-              choices = c("", sort(valid_proteins)),
+              choices = c("", sort(unique(valid_proteins))),
               server = TRUE
             )
           }
@@ -1846,9 +1849,14 @@ plot15_obj <- reactive({
     # Coverage helpers (fasta_index_exact, fasta_seq_normalize,
     # protein_ids_contain, protein_coverage) live in modules/utils_fasta.r.
     coverage_plot_data_qc4 <- reactive({
-      req(input$selected_protein, input$fasta_file, data())
+      req(input$selected_protein, data())
       if (input$selected_protein == "") {
         return(list(protein_sequence = NULL))
+      }
+      if (is.null(input$fasta_file)) {
+        return(list(
+          info = "Upload a Protein FASTA file in the sidebar to display the 1D sequence map (the 3D viewer below can still fetch structures directly from AlphaFold DB / RCSB PDB)."
+        ))
       }
       tp <- input$selected_protein
       tix <- fasta_index_exact(tp, names(fasta_data()))
@@ -1880,6 +1888,14 @@ plot15_obj <- reactive({
 
     output$protein_coverage_plot_ui <- renderUI({
       pd <- coverage_plot_data_qc4()
+      if (!is.null(pd$info)) {
+        return(div(
+          style = "color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px 14px;font-size:13px;",
+          icon("circle-info"),
+          " ",
+          pd$info
+        ))
+      }
       if (!is.null(pd$error)) {
         return(div(
           style = "color:red;padding:15px;font-weight:bold;",
@@ -3244,6 +3260,46 @@ plot15_obj <- reactive({
           )
       },
       server = TRUE
+    )
+    # ── Embedded 3D Protein Structure & Peptide Coverage Viewer ──────────────
+    diann_3d_records <- reactive({
+      req(data())
+      d <- as.data.frame(data())
+      if (nrow(d) == 0L || !all(c("Protein.Ids", "Stripped.Sequence") %in% names(d))) {
+        return(NULL)
+      }
+      cls <- if ("Proteotypic" %in% names(d)) {
+        ifelse(!is.na(d$Proteotypic) & d$Proteotypic != 0, "Proteotypic", "Shared")
+      } else {
+        ifelse(!is.na(d$Protein.Ids) & grepl(";", d$Protein.Ids, fixed = TRUE), "Shared", "Proteotypic")
+      }
+      smp <- if ("Run" %in% names(d)) as.character(d$Run) else rep("All", nrow(d))
+      dt <- data.table::data.table(
+        protein_ids = as.character(d$Protein.Ids),
+        peptide = as.character(d$Stripped.Sequence),
+        classification = cls,
+        sample = smp
+      )
+      as.data.frame(dt[
+        !is.na(peptide) & nzchar(peptide),
+        .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared"),
+        by = .(protein_ids, peptide, sample)
+      ])
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = diann_3d_records,
+      fasta_seqs_r = reactive({
+        if (is.null(input$fasta_file)) NULL else fasta_data()
+      }),
+      fasta_headers_r = reactive({
+        if (is.null(input$fasta_file)) NULL else names(fasta_data())
+      }),
+      external_protein_r = reactive(input$selected_protein),
+      external_sample_r = reactive(input$selected_sample_psv),
+      de_novo = FALSE,
+      embedded = TRUE
     )
   })
 }
