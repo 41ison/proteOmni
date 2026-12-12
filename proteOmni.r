@@ -49,6 +49,7 @@ library(enrichplot)
 library(compiler)
 library(httr)
 library(jsonlite)
+library(NGLVieweR)
 
 # ── Session info & Logging ─────────────────────────────────────────────────
 cat("\n========== proteOmni Session Info ==========", "\n")
@@ -95,7 +96,8 @@ writeLines(
   "Biostrings",
   "lavaan",
   "arrow",
-  "ggsci"
+  "ggsci",
+  "NGLVieweR"
 )
 for (.pkg in .omni_pkgs) {
   .ver <- tryCatch(as.character(packageVersion(.pkg)), error = function(e) {
