@@ -853,6 +853,12 @@ EncyclopeDIA_body_ui <- function(id) {
             )
           )
         )
+      ),
+
+      # ── 3D Protein Viewer ─────────────────────────────────────────────────
+      tabPanel(
+        "3D Protein Viewer",
+        Protein3D_ui(ns("prot3d"), embedded = FALSE, de_novo = FALSE)
       )
     )
   )
@@ -1818,6 +1824,55 @@ EncyclopeDIA_server <- function(id) {
           device = "png"
         )
       }
+    )
+
+    # ── 3D Protein Structure & Peptide Coverage Viewer ───────────────────────
+    enc_3d_records <- reactive({
+      d <- tryCatch(mapped_data(), error = function(e) NULL)
+      if (is.null(d) || nrow(d) == 0L || !"stripped_peptide" %in% names(d)) {
+        return(NULL)
+      }
+      has_fasta <- !is.null(fasta_digest())
+      pids <- if (has_fasta && "mapped_proteins" %in% names(d)) {
+        ifelse(
+          !is.na(d$mapped_proteins) & nzchar(d$mapped_proteins),
+          as.character(d$mapped_proteins),
+          as.character(d$proteinIds)
+        )
+      } else {
+        as.character(d$proteinIds)
+      }
+      cls <- if (has_fasta && "classification" %in% names(d)) {
+        ifelse(
+          d$classification %in% c("Proteotypic", "Shared"),
+          as.character(d$classification),
+          ifelse(!is.na(pids) & grepl(";", pids, fixed = TRUE), "Shared", "Proteotypic")
+        )
+      } else {
+        ifelse(!is.na(pids) & grepl(";", pids, fixed = TRUE), "Shared", "Proteotypic")
+      }
+      smp <- if ("filename" %in% names(d)) as.character(d$filename) else rep("All", nrow(d))
+
+      dt <- data.table::data.table(
+        protein_ids = pids,
+        peptide = as.character(d$stripped_peptide),
+        classification = cls,
+        sample = smp
+      )
+      as.data.frame(dt[
+        !is.na(peptide) & nzchar(peptide) & !is.na(protein_ids) & nzchar(protein_ids),
+        .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared"),
+        by = .(protein_ids, peptide, sample)
+      ])
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = enc_3d_records,
+      fasta_seqs_r = reactive(attr(fasta_digest(), "fasta_seqs")),
+      fasta_headers_r = reactive(attr(fasta_digest(), "fasta_headers")),
+      de_novo = FALSE,
+      embedded = FALSE
     )
   })
 }
