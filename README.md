@@ -273,13 +273,13 @@ The **Statistics** selector in the sidebar switches between **limma** (default) 
 
 **Observation:** Starting from July 2026, Casanovo have a dedicated GUI built in Java language. Please, use the [CasanovoGUI app](https://github.com/Noble-Lab/CasanovoGUI).
 
-Visualiser for [Casanovo](https://github.com/Noble-Lab/casanovo) *de novo* sequencing output. Loads all `.mztab` files from a user-specified directory. Sidebar filters: Casanovo score, mean per-amino-acid score, RT tolerance for the modification diagnostic, plot colour, N/C-terminus logo widths, and optional FASTA upload (using a fast `I/L`-equivalent proteome k-mer aligner over distinct filtered peptides).
+Visualiser for [Casanovo](https://github.com/Noble-Lab/casanovo) *de novo* sequencing output. Loads all `.mztab` files from a user-specified directory. Sidebar filters: Casanovo score, geometric mean per-amino-acid score (consistent with the official CasanovoGUI formula), RT tolerance for the modification diagnostic, plot colour, N/C-terminus logo widths, and optional FASTA upload (using a fast `I/L`-equivalent proteome k-mer aligner over distinct filtered peptides).
 
 **Tabs:**
 
 | Tab | Content |
 |---|---|
-| **Interactive Plot Viewer** | Run metadata and ingest summary, plus a single-plot builder with 19 graphics: score and mean AA-score distributions, peptide length, charge state, m/z error, score vs. mean AA score, retained PSMs vs. score threshold (elbow), RT vs. m/z error, RT vs. PSM count, modifications summary, modified vs. unmodified PSMs, GRAVY, pI, median score by peptide length, m/z error vs. score, amino acid frequencies, N/C-terminus sequence logos, N:C-terminus co-occurrence probability |
+| **Interactive Plot Viewer** | Run metadata and ingest summary, plus a single-plot builder with 19 graphics: score and geometric mean AA-score distributions, peptide length, charge state, m/z error, score vs. geometric mean AA score, retained PSMs vs. score threshold (elbow), RT vs. m/z error, RT vs. PSM count, modifications summary, modified vs. unmodified PSMs, GRAVY, pI, median score by peptide length, m/z error vs. score, amino acid frequencies, N/C-terminus sequence logos, N:C-terminus co-occurrence probability |
 | **PSM Table** | Filtered PSM table |
 | **3D Protein Viewer** | Interactive 3D protein structure viewer with `I/L`-equivalent *de novo* peptide coverage highlighting (select a FASTA-mapped protein or type any UniProtKB accession directly; AlphaFold DB, RCSB PDB, or local `.pdb`/`.cif` upload) |
 
