@@ -996,7 +996,8 @@ PSManalyst_ui <- function(id) {
                 )
               )
             ),
-            uiOutput(ns("protein_coverage_plot_ui"))
+            uiOutput(ns("protein_coverage_plot_ui")),
+            Protein3D_ui(ns("prot3d"), embedded = TRUE)
           )
         )
       ),
@@ -2416,24 +2417,28 @@ PSManalyst_server <- function(id) {
       )
     })
 
-    # Protein selector from protein_data
+    # Protein selector from protein_data (with fallback to PSM data())
     observe({
-      req(protein_data())
+      src_df <- tryCatch(protein_data(), error = function(e) NULL)
+      if (is.null(src_df)) {
+        src_df <- tryCatch(data(), error = function(e) NULL)
+      }
+      req(src_df)
       proteins_in_data <- NULL
-      if ("entry_name" %in% colnames(protein_data())) {
-        proteins_in_data <- unique(protein_data()$entry_name)
-      } else if ("protein_id" %in% colnames(protein_data())) {
-        proteins_in_data <- unique(protein_data()$protein_id)
-      } else if ("protein" %in% colnames(protein_data())) {
-        proteins_in_data <- unique(protein_data()$protein)
+      if ("entry_name" %in% colnames(src_df)) {
+        proteins_in_data <- unique(src_df$entry_name)
+      } else if ("protein_id" %in% colnames(src_df)) {
+        proteins_in_data <- unique(src_df$protein_id)
+      } else if ("protein" %in% colnames(src_df)) {
+        proteins_in_data <- unique(src_df$protein)
       }
       if (!is.null(proteins_in_data) && length(proteins_in_data) > 0) {
-        proteins_in_data <- sort(proteins_in_data[!is.na(proteins_in_data)])
+        proteins_in_data <- sort(proteins_in_data[!is.na(proteins_in_data) & nzchar(proteins_in_data)])
         updateSelectizeInput(
           session,
           "selected_protein",
           choices = c("", proteins_in_data),
-          server = FALSE,
+          server = TRUE,
           options = list(placeholder = "Type to search for a protein")
         )
       }
@@ -3774,6 +3779,110 @@ PSManalyst_server <- function(id) {
 
         data.table::fwrite(export_df, file = file, sep = "\t", na = "NA")
       }
+    )
+
+    # ── Embedded 3D Protein Structure & Peptide Coverage Viewer ──────────────
+    fragpipe_id_lookup <- reactive({
+      lkp <- character(0)
+      add_pairs <- function(df) {
+        if (is.null(df) || !is.data.frame(df) || nrow(df) == 0L) return()
+        acc_col <- if ("protein_id" %in% names(df)) {
+          as.character(df$protein_id)
+        } else if ("protein" %in% names(df)) {
+          vapply(df$protein, extract_uniprot_accession, character(1), USE.NAMES = FALSE)
+        } else {
+          NULL
+        }
+        if (is.null(acc_col)) return()
+        for (col_nm in intersect(c("entry_name", "protein", "gene"), names(df))) {
+          keys <- as.character(df[[col_nm]])
+          ok <- !is.na(keys) & nzchar(keys) & !is.na(acc_col) & nzchar(acc_col)
+          if (any(ok)) {
+            sub_k <- keys[ok]
+            sub_v <- acc_col[ok]
+            dedup <- !duplicated(sub_k)
+            lkp[sub_k[dedup]] <<- sub_v[dedup]
+          }
+        }
+      }
+      add_pairs(tryCatch(protein_data(), error = function(e) NULL))
+      add_pairs(tryCatch(data(), error = function(e) NULL))
+      lkp
+    })
+
+    fragpipe_3d_records <- reactive({
+      pd <- tryCatch(data(), error = function(e) NULL)
+      if (is.null(pd) || nrow(pd) == 0L) {
+        return(NULL)
+      }
+      sc <- if ("peptide" %in% names(pd)) {
+        "peptide"
+      } else if ("peptide_sequence" %in% names(pd)) {
+        "peptide_sequence"
+      } else if ("sequence" %in% names(pd)) {
+        "sequence"
+      } else {
+        return(NULL)
+      }
+
+      # Combine primary protein identifiers (entry_name / protein_id / protein)
+      # plus mapped_proteins so whole-token lookup finds every peptide assigned
+      # to the selected protein regardless of sidebar identifier mode.
+      p_parts <- list()
+      for (pc in intersect(c("protein_id", "entry_name", "protein"), names(pd))) {
+        p_parts[[pc]] <- ifelse(is.na(pd[[pc]]), "", as.character(pd[[pc]]))
+      }
+      if (length(p_parts) == 0L) {
+        return(NULL)
+      }
+      prim_ids <- do.call(paste, c(p_parts, sep = "|"))
+      if ("mapped_proteins" %in% names(pd)) {
+        mp <- ifelse(is.na(pd$mapped_proteins) | !nzchar(trimws(pd$mapped_proteins)),
+                     "",
+                     gsub(",\\s*", ";", as.character(pd$mapped_proteins)))
+        prot_col <- ifelse(nzchar(mp), paste(prim_ids, mp, sep = ";"), prim_ids)
+      } else {
+        prot_col <- prim_ids
+      }
+
+      cls <- if ("is_unique" %in% names(pd)) {
+        ifelse(!is.na(pd$is_unique) & as.logical(pd$is_unique), "Proteotypic", "Shared")
+      } else if ("mapped_proteins" %in% names(pd)) {
+        ifelse(is.na(pd$mapped_proteins) | !nzchar(trimws(pd$mapped_proteins)), "Proteotypic", "Shared")
+      } else {
+        rep("Proteotypic", nrow(pd))
+      }
+
+      raw_seq <- as.character(pd[[sc]])
+      clean_seq <- gsub("[^A-Z]", "", gsub("\\[.*?\\]", "", toupper(raw_seq)))
+      smp <- if ("sample_name" %in% names(pd)) as.character(pd$sample_name) else rep("All", nrow(pd))
+
+      dt <- data.table::data.table(
+        protein_ids = prot_col,
+        peptide = clean_seq,
+        classification = cls,
+        sample = smp
+      )
+      as.data.frame(dt[
+        !is.na(peptide) & nzchar(peptide),
+        .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared"),
+        by = .(protein_ids, peptide, sample)
+      ])
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = fragpipe_3d_records,
+      fasta_seqs_r = reactive({
+        if (is.null(input$fasta_file)) NULL else fasta_data()
+      }),
+      fasta_headers_r = reactive({
+        if (is.null(input$fasta_file)) NULL else names(fasta_data())
+      }),
+      id_lookup_r = fragpipe_id_lookup,
+      external_protein_r = reactive(input$selected_protein),
+      de_novo = FALSE,
+      embedded = TRUE
     )
   })
 }
