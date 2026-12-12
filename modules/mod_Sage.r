@@ -1004,6 +1004,12 @@ Sage_body_ui <- function(id) {
           collapsible = TRUE,
           DT::dataTableOutput(ns("ibaq_table"))
         ))
+      ),
+
+      # ── 3D Protein Viewer ───────────────────────────────────────────────
+      tabPanel(
+        "3D Protein Viewer",
+        Protein3D_ui(ns("prot3d"), embedded = FALSE, de_novo = FALSE)
       )
     )
   )
@@ -2491,5 +2497,79 @@ Sage_server <- function(id) {
           digits = 3
         )
     })
+
+    # ── 3D Protein Structure & Peptide Coverage Viewer ───────────────────────
+    sage_3d_records <- reactive({
+      d <- tryCatch(filtered_data(), error = function(e) NULL)
+      if (!is.null(d) && nrow(d) > 0L && "proteins" %in% names(d)) {
+        raw_pep <- if ("stripped_peptide" %in% names(d)) {
+          as.character(d$stripped_peptide)
+        } else if ("peptide" %in% names(d)) {
+          gsub("[^A-Z]", "", gsub("\\[.*?\\]", "", toupper(as.character(d$peptide))))
+        } else {
+          return(NULL)
+        }
+        pids <- as.character(d$proteins)
+        cls <- ifelse(!is.na(pids) & grepl(";", pids, fixed = TRUE), "Shared", "Proteotypic")
+        smp <- if ("filename" %in% names(d)) as.character(d$filename) else rep("All", nrow(d))
+        dt <- data.table::data.table(
+          protein_ids = pids,
+          peptide = raw_pep,
+          classification = cls,
+          sample = smp
+        )
+        return(as.data.frame(dt[
+          !is.na(peptide) & nzchar(peptide) & !is.na(protein_ids) & nzchar(protein_ids),
+          .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared"),
+          by = .(protein_ids, peptide, sample)
+        ]))
+      }
+
+      # Fallback when only lfq.parquet is loaded in the Sage folder
+      lfq <- lfq_data_rv()
+      if (!is.null(lfq) && nrow(lfq) > 0L) {
+        lfq_long <- tryCatch(
+          filter_sage_lfq(lfq, q_max = input$lfq_qmax %||% 0.01, remove_shared = FALSE),
+          error = function(e) NULL
+        )
+        if (!is.null(lfq_long) && nrow(lfq_long) > 0L) {
+          raw_pep <- if ("stripped_peptide" %in% names(lfq_long)) {
+            as.character(lfq_long$stripped_peptide)
+          } else {
+            gsub("[^A-Z]", "", gsub("\\[.*?\\]", "", toupper(as.character(lfq_long$peptide))))
+          }
+          pids <- as.character(lfq_long$proteins)
+          cls <- ifelse(!is.na(pids) & grepl(";", pids, fixed = TRUE), "Shared", "Proteotypic")
+          smp <- if ("filename" %in% names(lfq_long)) as.character(lfq_long$filename) else rep("All", nrow(lfq_long))
+          dt <- data.table::data.table(
+            protein_ids = pids,
+            peptide = raw_pep,
+            classification = cls,
+            sample = smp
+          )
+          return(as.data.frame(dt[
+            !is.na(peptide) & nzchar(peptide) & !is.na(protein_ids) & nzchar(protein_ids),
+            .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared"),
+            by = .(protein_ids, peptide, sample)
+          ]))
+        }
+      }
+      NULL
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = sage_3d_records,
+      fasta_seqs_r = reactive({
+        ib <- tryCatch(ibaq_sequences(), error = function(e) NULL)
+        if (is.null(ib)) NULL else ib$seqs
+      }),
+      fasta_headers_r = reactive({
+        ib <- tryCatch(ibaq_sequences(), error = function(e) NULL)
+        if (is.null(ib)) NULL else names(ib$seqs)
+      }),
+      de_novo = FALSE,
+      embedded = FALSE
+    )
   })
 }
