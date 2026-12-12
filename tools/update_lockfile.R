@@ -67,6 +67,7 @@ cran_bioc_direct <- c(
   "jsonlite",
   "arrow",
   "Peptides",
+  "NGLVieweR",
   # Bioconductor
   "limma",
   "edgeR",
