@@ -257,7 +257,9 @@ test_that("run_sam returns the long layout the module expects", {
 
 test_that("the SAM plots build from a results table", {
   skip_if_not_installed("ggplot2")
+  skip_if_not_installed("ggtext")
   withr::local_package("ggplot2")
+  withr::local_package("ggtext")
   cm <- build_contrast_matrix(pq_contrasts[1], c("m0", "m1", "m2"))
   rs <- run_sam(pq_log2_67, pq_groups, cm, n_perm = 50, seed = 1)
   lr <- rs$results
