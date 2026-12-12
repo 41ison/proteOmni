@@ -420,6 +420,21 @@ SeqProfile_body_ui <- function(id) {
             plotly::plotlyOutput(ns("spectrum_plot"), height = 380)
           )
         )
+      ),
+
+      # ── Tab 3: 3D Protein Viewer ───────────────────────────────────────────
+      tabPanel(
+        "3D Protein Viewer",
+        value = "viewer3d",
+        Protein3D_ui(
+          ns("prot3d"),
+          embedded = FALSE,
+          de_novo = FALSE,
+          single_protein = TRUE,
+          sample_label = "Digestion Set:",
+          all_samples_label = "Counted In-Range Peptides",
+          coverage_label = "Display in-silico digested peptide coverage"
+        )
       )
     )
   )
@@ -1491,5 +1506,98 @@ SeqProfile_server <- function(id) {
       ) |>
         plotly::config(displaylogo = FALSE)
     })
+
+    # ── Tab 3: 3D Protein Structure & Digestion Coverage Viewer ──────────────
+    seqprofile_active_id <- reactive({
+      extract_sequence_box_protein_id(input$sequence, input$accession)
+    })
+
+    seqprofile_fasta_map <- reactive({
+      cs <- clean_protein_sequence(input$sequence)
+      if (!nzchar(cs$sequence) || length(cs$illegal_chars) > 0L) {
+        return(NULL)
+      }
+      pid <- seqprofile_active_id()
+      if (!nzchar(pid)) pid <- "TargetProtein"
+      out <- stats::setNames(cs$sequence, pid)
+      if (!is.na(cs$header) && nzchar(cs$header)) {
+        attr(out, "fasta_headers") <- cs$header
+      }
+      out
+    })
+
+    seqprofile_3d_digest <- reactive({
+      cs <- clean_protein_sequence(input$sequence)
+      if (!nzchar(cs$sequence) || length(cs$illegal_chars) > 0L) {
+        return(NULL)
+      }
+      # Prefer the last explicit Digest result when it matches the active sequence
+      prev_dig <- tryCatch(digest_result(), error = function(e) NULL)
+      if (!is.null(prev_dig) && identical(prev_dig$sequence, cs$sequence)) {
+        return(prev_dig)
+      }
+      tryCatch(
+        run_seq_digest(
+          cs$sequence,
+          input$enzyme %||% "trypsin",
+          list(
+            residues = input$custom_residues,
+            terminus = input$custom_terminus,
+            blocked_by = input$custom_blocked,
+            max_missed = input$max_missed %||% 0L,
+            min_len = input$min_len %||% 6L,
+            max_len = input$max_len %||% 30L,
+            mz_min = if (isTRUE(input$mz_filter)) input$mz_min else NA,
+            mz_max = if (isTRUE(input$mz_filter)) input$mz_max else NA,
+            carbamidomethyl = isTRUE(input$carbamidomethyl),
+            oxidation = isTRUE(input$oxidation)
+          )
+        ),
+        error = function(e) NULL
+      )
+    })
+
+    seqprofile_3d_records <- reactive({
+      dig <- seqprofile_3d_digest()
+      if (is.null(dig) || is.null(dig$peptides) || nrow(dig$peptides) == 0L) {
+        return(NULL)
+      }
+      pep <- dig$peptides[dig$peptides$in_range, , drop = FALSE]
+      if (nrow(pep) == 0L) {
+        return(NULL)
+      }
+      pid <- seqprofile_active_id()
+      if (!nzchar(pid)) pid <- "TargetProtein"
+
+      # Unique within protein sequence -> Proteotypic; internal repeat -> Shared
+      u_seqs <- unique(pep$sequence)
+      occ_map <- vapply(
+        u_seqs,
+        function(sq) length(peptide_starts(sq, dig$sequence)),
+        integer(1)
+      )
+      cls <- ifelse(occ_map[match(pep$sequence, u_seqs)] > 1L, "Shared", "Proteotypic")
+
+      data.frame(
+        protein_ids = rep(pid, nrow(pep)),
+        peptide = as.character(pep$sequence),
+        classification = cls,
+        sample = rep(paste0(dig$enzyme_name, " (in-range)"), nrow(pep)),
+        count = rep(1, nrow(pep)),
+        stringsAsFactors = FALSE
+      )
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = seqprofile_3d_records,
+      fasta_seqs_r = seqprofile_fasta_map,
+      fasta_headers_r = reactive(attr(seqprofile_fasta_map(), "fasta_headers")),
+      external_protein_r = seqprofile_active_id,
+      de_novo = FALSE,
+      embedded = FALSE,
+      single_protein = TRUE,
+      all_samples_label = "Counted In-Range Peptides"
+    )
   })
 }
