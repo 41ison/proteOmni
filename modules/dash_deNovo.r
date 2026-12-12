@@ -31,7 +31,18 @@ suppressPackageStartupMessages({
   library(colourpicker)
   library(DT)
   library(arrow)
+  library(data.table)
+  library(NGLVieweR)
 })
+
+if (!exists("Fasta_sidebar_ui", mode = "function")) {
+  for (.uf in c("modules/utils_fasta.r", "utils_fasta.r")) {
+    if (file.exists(.uf)) {
+      source(.uf)
+      break
+    }
+  }
+}
 
 # ── Ingestion settings ────────────────────────────────────────────────────────
 ## Number of text lines parsed per chunk when streaming an .mztab to parquet.
@@ -579,7 +590,8 @@ deNovo_sidebar_ui <- function(id) {
         class = "dl-btn",
         style = "width:100%;text-align:left;"
       )
-    )
+    ),
+    Fasta_sidebar_ui(ns("fasta"), show_missed_cleavages = FALSE)
   )
 }
 
@@ -634,6 +646,12 @@ deNovo_body_ui <- function(id) {
             DT::dataTableOutput(ns("psm_table"))
           )
         ))
+      ),
+
+      # ── 3D Protein Viewer ────────────────────────────────────────────────────
+      tabPanel(
+        "3D Protein Viewer",
+        Protein3D_ui(ns("prot3d"), embedded = FALSE, de_novo = TRUE)
       )
     )
   )
@@ -2620,6 +2638,69 @@ deNovo_server <- function(id) {
           digits = 3
         )
     })
+
+    # ── FASTA Mapping & 3D Protein Structure / De Novo Peptide Coverage Viewer ─
+    fasta_seqs <- Fasta_server("fasta", digest = FALSE)
+    fasta_index <- reactive({
+      fs <- fasta_seqs()
+      if (is.null(fs)) NULL else build_proteome_index(fs, il_equivalent = TRUE)
+    })
+
+    dn_distinct_peptides <- reactive({
+      q <- tryCatch(data_q(), error = function(e) NULL)
+      if (is.null(q)) return(NULL)
+      if ("filename" %in% names(q)) {
+        q |>
+          dplyr::filter(!is.na(stripped_sequence), nzchar(stripped_sequence)) |>
+          dplyr::count(filename, stripped_sequence, name = "count") |>
+          dplyr::collect()
+      } else {
+        df <- q |>
+          dplyr::filter(!is.na(stripped_sequence), nzchar(stripped_sequence)) |>
+          dplyr::count(stripped_sequence, name = "count") |>
+          dplyr::collect()
+        df$filename <- "All"
+        df
+      }
+    })
+
+    dn_3d_records <- reactive({
+      pep_df <- dn_distinct_peptides()
+      if (is.null(pep_df) || nrow(pep_df) == 0L) {
+        return(NULL)
+      }
+      idx <- fasta_index()
+      if (!is.null(idx)) {
+        aligned <- align_peptides_to_proteome(
+          unique(pep_df$stripped_sequence),
+          idx,
+          il_equivalent = TRUE
+        )
+        m <- match(pep_df$stripped_sequence, aligned$peptide)
+        pids <- aligned$mapped_proteins[m]
+        cls <- aligned$classification[m]
+      } else {
+        pids <- rep(NA_character_, nrow(pep_df))
+        cls <- rep("Unmapped", nrow(pep_df))
+      }
+      data.frame(
+        protein_ids = pids,
+        peptide = as.character(pep_df$stripped_sequence),
+        classification = cls,
+        sample = as.character(pep_df$filename),
+        count = as.numeric(pep_df$count),
+        stringsAsFactors = FALSE
+      )
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = dn_3d_records,
+      fasta_seqs_r = fasta_seqs,
+      fasta_headers_r = reactive(attr(fasta_seqs(), "fasta_headers")),
+      de_novo = TRUE,
+      embedded = FALSE
+    )
   })
 }
 
