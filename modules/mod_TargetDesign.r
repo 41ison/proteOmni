@@ -399,17 +399,26 @@ TargetDesign_body_ui <- function(id) {
       )
     ),
 
-    # ── 2. Assay Design Summary & Sequence Map ───────────────────────────────
-    fluidRow(
-      box(
-        title = "Assay Design Summary & Candidate Coverage Map",
-        status = "primary",
-        solidHeader = TRUE,
-        width = 12,
-        collapsible = TRUE,
-        uiOutput(ns("design_summary"))
-      )
-    ),
+    tabsetPanel(
+      id = ns("tabs"),
+      type = "tabs",
+
+      # ── Tab 1: Assay Design & Transitions ──────────────────────────────────
+      tabPanel(
+        "Assay Design & Transitions",
+        value = "design",
+
+        # ── 2. Assay Design Summary & Sequence Map ───────────────────────────
+        fluidRow(
+          box(
+            title = "Assay Design Summary & Candidate Coverage Map",
+            status = "primary",
+            solidHeader = TRUE,
+            width = 12,
+            collapsible = TRUE,
+            uiOutput(ns("design_summary"))
+          )
+        ),
 
     # ── 3. Ranked Surrogate Peptide Candidates ───────────────────────────────
     fluidRow(
@@ -522,6 +531,23 @@ TargetDesign_body_ui <- function(id) {
               " 2016;62(1):48-69. PMCID: PMC4830481."
             )
           )
+        )
+      )
+    )
+      ),
+
+      # ── Tab 2: 3D Protein Viewer ───────────────────────────────────────────
+      tabPanel(
+        "3D Protein Viewer",
+        value = "viewer3d",
+        Protein3D_ui(
+          ns("prot3d"),
+          embedded = FALSE,
+          de_novo = FALSE,
+          single_protein = TRUE,
+          sample_label = "Candidate Tier Subset:",
+          all_samples_label = "Active Tier Filter",
+          coverage_label = "Display surrogate candidate peptide coverage"
         )
       )
     )
@@ -1215,6 +1241,137 @@ TargetDesign_server <- function(id) {
         )
         data.table::fwrite(tr_df, file = file, sep = "\t", na = "NA")
       }
+    )
+
+    # ── Tab 2: 3D Protein Structure & Surrogate Candidate Coverage Viewer ────
+    td_active_id <- reactive({
+      extract_sequence_box_protein_id(input$sequence, input$accession)
+    })
+
+    td_fasta_map <- reactive({
+      cs <- clean_protein_sequence(input$sequence)
+      if (!nzchar(cs$sequence) || length(cs$illegal_chars) > 0L) {
+        return(NULL)
+      }
+      pid <- td_active_id()
+      if (!nzchar(pid)) pid <- "TargetProtein"
+      out <- stats::setNames(cs$sequence, pid)
+      if (!is.na(cs$header) && nzchar(cs$header)) {
+        attr(out, "fasta_headers") <- cs$header
+      }
+      out
+    })
+
+    td_3d_candidates <- reactive({
+      cs <- clean_protein_sequence(input$sequence)
+      if (!nzchar(cs$sequence) || length(cs$illegal_chars) > 0L) {
+        return(NULL)
+      }
+      # Prefer explicit Evaluate Candidates result when matching active sequence
+      evaluated <- tryCatch(design_result(), error = function(e) NULL)
+      cands <- if (!is.null(evaluated) && identical(evaluated$digest$sequence, cs$sequence)) {
+        evaluated$candidates
+      } else {
+        opt_min <- max(5L, as.integer(input$opt_min_len %||% 8L))
+        opt_max <- max(opt_min, as.integer(input$opt_max_len %||% 22L))
+        mz_lo <- as.numeric(input$mz_min %||% 350)
+        mz_hi <- as.numeric(input$mz_max %||% 1250)
+        min_tr <- max(1L, as.integer(input$min_transitions %||% 3L))
+        max_tr <- max(min_tr, as.integer(input$max_transitions %||% 5L))
+        dig <- tryCatch(
+          run_seq_digest(
+            cs$sequence,
+            input$enzyme %||% "trypsin",
+            list(
+              residues = input$custom_residues,
+              terminus = input$custom_terminus,
+              blocked_by = input$custom_blocked,
+              max_missed = input$max_missed %||% 0L,
+              min_len = opt_min,
+              max_len = opt_max,
+              mz_min = mz_lo,
+              mz_max = mz_hi,
+              carbamidomethyl = isTRUE(input$carbamidomethyl),
+              oxidation = isTRUE(input$oxidation)
+            )
+          ),
+          error = function(e) NULL
+        )
+        if (is.null(dig)) return(NULL)
+        tryCatch(
+          evaluate_targeted_candidates(
+            dig,
+            digest_df = proteome_digest(),
+            opts = list(
+              opt_min_len = opt_min,
+              opt_max_len = opt_max,
+              hard_min_len = min(7L, opt_min),
+              hard_max_len = max(25L, opt_max),
+              mz_min = mz_lo,
+              mz_max = mz_hi,
+              min_transitions = min_tr,
+              max_transitions = max_tr,
+              allow_alkylated_cys = isTRUE(input$allow_alkylated_cys),
+              penalize_met = isTRUE(input$penalize_met),
+              penalize_trp = isTRUE(input$penalize_trp),
+              equate_il = isTRUE(input$equate_il)
+            )
+          ),
+          error = function(e) NULL
+        )
+      }
+      if (is.null(cands) || nrow(cands) == 0L) {
+        return(NULL)
+      }
+      mode <- input$tier_filter %||% "all"
+      if (identical(mode, "recommended")) {
+        cands[cands$tier == "Recommended", , drop = FALSE]
+      } else if (identical(mode, "viable")) {
+        cands[cands$tier %in% c("Recommended", "Conditional"), , drop = FALSE]
+      } else {
+        cands
+      }
+    })
+
+    td_3d_records <- reactive({
+      d <- td_3d_candidates()
+      if (is.null(d) || nrow(d) == 0L) {
+        return(NULL)
+      }
+      pid <- td_active_id()
+      if (!nzchar(pid)) pid <- "TargetProtein"
+
+      cls <- ifelse(
+        d$proteotypicity %in% c("Shared", "Repeated in sequence"),
+        "Shared",
+        "Proteotypic"
+      )
+      tier_lbl <- ifelse(
+        d$tier == "Recommended",
+        "Tier 1 · Recommended",
+        ifelse(d$tier == "Conditional", "Tier 2 · Conditional", "Tier 3 · Avoid")
+      )
+
+      data.frame(
+        protein_ids = rep(pid, nrow(d)),
+        peptide = as.character(d$sequence),
+        classification = cls,
+        sample = tier_lbl,
+        count = rep(1, nrow(d)),
+        stringsAsFactors = FALSE
+      )
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = td_3d_records,
+      fasta_seqs_r = td_fasta_map,
+      fasta_headers_r = reactive(attr(td_fasta_map(), "fasta_headers")),
+      external_protein_r = td_active_id,
+      de_novo = FALSE,
+      embedded = FALSE,
+      single_protein = TRUE,
+      all_samples_label = "Active Tier Filter"
     )
   })
 }
