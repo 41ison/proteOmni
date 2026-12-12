@@ -1439,7 +1439,8 @@ MaxQuantMSMS_sidebar_ui <- function(id) {
         value = 0.5,
         step = 0.1
       )
-    )
+    ),
+    Fasta_sidebar_ui(ns("fasta"), show_missed_cleavages = FALSE)
   )
 }
 
@@ -1782,6 +1783,12 @@ MaxQuantMSMS_body_ui <- function(id) {
           DT::dataTableOutput(ns("mod_diag_table"))
         )
       )
+    ),
+
+    # ── Tab 7: 3D Protein Viewer ─────────────────────────────────────────────
+    tabPanel(
+      title = tagList(icon("cube"), "3D Protein Viewer"),
+      Protein3D_ui(ns("prot3d"), embedded = FALSE, de_novo = FALSE)
     )
   )
 }
@@ -2759,5 +2766,123 @@ MaxQuantMSMS_server <- function(id) {
           digits = 3
         )
     })
+
+    # ── 3D Protein Structure & Peptide Coverage Viewer ───────────────────────
+    mq_fasta <- Fasta_server("fasta", digest = FALSE)
+
+    mq_3d_records <- reactive({
+      pep <- peptides_rv()
+      if (!is.null(pep) && nrow(pep) > 0L && "Sequence" %in% names(pep)) {
+        pids <- if ("Proteins" %in% names(pep)) {
+          p_raw <- as.character(pep[["Proteins"]])
+          if ("Leading razor protein" %in% names(pep)) {
+            lrp <- as.character(pep[["Leading razor protein"]])
+            ifelse(is.na(p_raw) | !nzchar(p_raw), lrp, p_raw)
+          } else {
+            p_raw
+          }
+        } else if ("Leading razor protein" %in% names(pep)) {
+          as.character(pep[["Leading razor protein"]])
+        } else {
+          return(NULL)
+        }
+
+        cls <- if ("Unique (Proteins)" %in% names(pep)) {
+          u_val <- tolower(trimws(as.character(pep[["Unique (Proteins)"]])))
+          ifelse(u_val %in% c("yes", "+", "true", "1"), "Proteotypic", "Shared")
+        } else {
+          ifelse(!is.na(pids) & grepl(";", pids, fixed = TRUE), "Shared", "Proteotypic")
+        }
+
+        exps <- pep_experiments(pep)
+        if (length(exps) > 0L) {
+          exp_cols <- paste0("Experiment ", exps)
+          base_dt <- data.table::data.table(
+            row_id = seq_len(nrow(pep)),
+            protein_ids = pids,
+            peptide = as.character(pep[["Sequence"]]),
+            classification = cls
+          )
+          mat_exp <- as.data.frame(pep[, .SD, .SDcols = exp_cols])
+          long_list <- lapply(seq_along(exps), function(i) {
+            cnt <- suppressWarnings(as.numeric(mat_exp[[i]]))
+            ok <- !is.na(cnt) & cnt > 0
+            if (!any(ok)) return(NULL)
+            data.frame(
+              protein_ids = base_dt$protein_ids[ok],
+              peptide = base_dt$peptide[ok],
+              classification = base_dt$classification[ok],
+              sample = rep(exps[i], sum(ok)),
+              count = cnt[ok],
+              stringsAsFactors = FALSE
+            )
+          })
+          long_list <- Filter(Negate(is.null), long_list)
+          if (length(long_list) > 0L) {
+            return(do.call(rbind, long_list))
+          }
+        }
+
+        msms_cnt <- if ("MS/MS Count" %in% names(pep)) {
+          suppressWarnings(as.numeric(pep[["MS/MS Count"]]))
+        } else {
+          rep(1, nrow(pep))
+        }
+        msms_cnt[is.na(msms_cnt) | msms_cnt <= 0] <- 1
+        return(data.frame(
+          protein_ids = pids,
+          peptide = as.character(pep[["Sequence"]]),
+          classification = cls,
+          sample = rep("All", nrow(pep)),
+          count = msms_cnt,
+          stringsAsFactors = FALSE
+        ))
+      }
+
+      # Fallback to evidence.txt when peptides.txt is absent
+      ev <- raw_evidence_rv()
+      if (!is.null(ev) && nrow(ev) > 0L && "Sequence" %in% names(ev)) {
+        rev_flag <- if ("Reverse" %in% names(ev)) !is.na(ev[["Reverse"]]) & ev[["Reverse"]] == "+" else rep(FALSE, nrow(ev))
+        con_flag <- if ("Potential contaminant" %in% names(ev)) !is.na(ev[["Potential contaminant"]]) & ev[["Potential contaminant"]] == "+" else rep(FALSE, nrow(ev))
+        ev_sub <- ev[!(rev_flag | con_flag)]
+        if (nrow(ev_sub) == 0L) return(NULL)
+        pids <- if ("Proteins" %in% names(ev_sub)) {
+          as.character(ev_sub[["Proteins"]])
+        } else if ("Leading razor protein" %in% names(ev_sub)) {
+          as.character(ev_sub[["Leading razor protein"]])
+        } else {
+          return(NULL)
+        }
+        cls <- ifelse(!is.na(pids) & grepl(";", pids, fixed = TRUE), "Shared", "Proteotypic")
+        smp <- if ("Experiment" %in% names(ev_sub)) {
+          as.character(ev_sub[["Experiment"]])
+        } else if ("Raw file" %in% names(ev_sub)) {
+          as.character(ev_sub[["Raw file"]])
+        } else {
+          rep("All", nrow(ev_sub))
+        }
+        dt <- data.table::data.table(
+          protein_ids = pids,
+          peptide = as.character(ev_sub[["Sequence"]]),
+          classification = cls,
+          sample = smp
+        )
+        return(as.data.frame(dt[
+          !is.na(peptide) & nzchar(peptide),
+          .(count = .N, classification = if (any(classification == "Proteotypic")) "Proteotypic" else "Shared"),
+          by = .(protein_ids, peptide, sample)
+        ]))
+      }
+      NULL
+    })
+
+    Protein3D_server(
+      "prot3d",
+      records_r = mq_3d_records,
+      fasta_seqs_r = mq_fasta,
+      fasta_headers_r = reactive(attr(mq_fasta(), "fasta_headers")),
+      de_novo = FALSE,
+      embedded = FALSE
+    )
   })
 }
