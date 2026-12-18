@@ -50,12 +50,29 @@ test_that("s0 is estimated as a quantile of s, with the small-data fallback", {
   expect_equal(small, unname(stats::quantile(s[1:100], 0.05)))
 })
 
-test_that("two-group contrasts with few splits are enumerated completely", {
+test_that("two-group contrasts with few splits are enumerated completely, including at exact n_perm == choose(2k, k)", {
   labs <- sam_labellings(rep(c("A", "B"), each = 3), n_perm = 1000)
   expect_true(attr(labs, "complete"))
   expect_equal(ncol(labs), choose(6, 3))
   expect_equal(nrow(unique(t(labs))), choose(6, 3))
   expect_true(all(colSums(labs == "A") == 3))
+
+  # Exact boundary n_perm == n_distinct must enumerate rather than sample randomly.
+  labs_exact20 <- sam_labellings(
+    rep(c("A", "B"), each = 3),
+    n_perm = choose(6, 3)
+  )
+  expect_true(attr(labs_exact20, "complete"))
+  expect_identical(attr(labs_exact20, "n_distinct"), 20)
+  expect_equal(nrow(unique(t(labs_exact20))), 20)
+
+  labs_exact70 <- sam_labellings(
+    rep(c("A", "B"), each = 4),
+    n_perm = choose(8, 4)
+  )
+  expect_true(attr(labs_exact70, "complete"))
+  expect_identical(attr(labs_exact70, "n_distinct"), 70)
+  expect_equal(nrow(unique(t(labs_exact70))), 70)
 
   set.seed(1)
   labs <- sam_labellings(rep(c("A", "B"), each = 6), n_perm = 100)
@@ -253,6 +270,59 @@ test_that("run_sam returns the long layout the module expects", {
   )
   expect_equal(stat_result_columns(rs$results)$fdr, "q.value")
   expect_equal(stat_result_columns(data.frame(adj.P.Val = 1))$fdr, "adj.P.Val")
+})
+
+test_that("run_sam supports s0_mode percentile/zero, multi-group contrasts, and fdr = 1 guard", {
+  sub <- pq_log2_complete[1:120, ]
+  cm <- build_contrast_matrix(c("m1-m0", "(m1+m2)/2-m0"), c("m0", "m1", "m2"))
+
+  rs_zero <- run_sam(
+    sub,
+    pq_groups,
+    cm,
+    s0_mode = "zero",
+    n_perm = 60,
+    seed = 77
+  )
+  expect_equal(rs_zero$summary$s0, c(0, 0))
+
+  # 3-group linear contrast: check r(i) and pooled 3-group SE by hand.
+  multi <- rs_zero$results[rs_zero$results$comparison == "(m1+m2)/2-m0", ]
+  manual <- t(apply(sub, 1, function(v) {
+    m0 <- v[pq_groups == "m0"]
+    m1 <- v[pq_groups == "m1"]
+    m2 <- v[pq_groups == "m2"]
+    r <- 0.5 * mean(m1) + 0.5 * mean(m2) - mean(m0)
+    ss <- sum((m0 - mean(m0))^2) +
+      sum((m1 - mean(m1))^2) +
+      sum((m2 - mean(m2))^2)
+    s <- sqrt((0.25 / 3 + 0.25 / 3 + 1 / 3) * ss / (9 - 3))
+    c(r = r, s = s)
+  }))
+  expect_equal(multi$logFC, unname(manual[, "r"]))
+  expect_equal(multi$SE, unname(manual[, "s"]))
+  expect_equal(multi$d, multi$logFC / multi$SE)
+
+  rs_perc <- run_sam(
+    sub,
+    pq_groups,
+    cm[, 1, drop = FALSE],
+    s0_mode = "percentile",
+    s0_perc = 0.25,
+    n_perm = 50,
+    seed = 77
+  )
+  s_pos <- rs_perc$results$SE[rs_perc$results$SE > 0]
+  expect_equal(rs_perc$summary$s0, unname(stats::quantile(s_pos, 0.25)))
+
+  # Even at fdr = 1, proteins with sam_delta < 0 (behind d = dE) are not called.
+  null <- sam_sim(p = 200, n = 4, n_diff = 0, seed = 808)
+  set.seed(12)
+  fit_fdr1 <- sam_contrast(null$x, null$groups, w_ab, n_perm = 50, fdr = 1)
+  neg <- which(fit_fdr1$table$sam_delta < 0)
+  if (length(neg) > 0) {
+    expect_false(any(fit_fdr1$table$sam_called[neg]))
+  }
 })
 
 test_that("the SAM plots build from a results table", {
