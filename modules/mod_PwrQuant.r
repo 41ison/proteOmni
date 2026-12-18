@@ -384,6 +384,10 @@ groupwise_imputation <- function(
       }
       col_mean <- mean(x[, j], na.rm = TRUE)
       col_sd <- stats::sd(x[, j], na.rm = TRUE)
+      if (!is.finite(col_mean)) {
+        col_mean <- mean(x, na.rm = TRUE)
+        col_sd <- stats::sd(x, na.rm = TRUE)
+      }
       if (is.na(col_sd) || col_sd == 0) {
         col_sd <- 0.1
       }
@@ -532,14 +536,20 @@ groupwise_imputation <- function(
       }
       result <- tryCatch(
         {
-          if (ncol(g_mat) < 2L) {
-            stop("missForest needs at least 2 samples per group")
+          if (ncol(g_mat) < 2L || any(colSums(!is.na(g_mat)) == 0L)) {
+            stop(
+              "missForest needs at least 2 samples with observed values per group"
+            )
           }
           ximp <- missForest::missForest(
             as.data.frame(g_mat),
             verbose = verbose
           )$ximp
-          as.matrix(ximp)
+          res_mat <- as.matrix(ximp)
+          if (!identical(dim(res_mat), dim(g_mat))) {
+            stop("missForest returned unexpected dimensions")
+          }
+          res_mat
         },
         error = function(e) {
           warning(
@@ -611,7 +621,7 @@ bh_effective_alpha <- function(p, fdr = 0.05) {
 #' t_crit = qt(1 - alpha / 2, df). The non-central t is used rather than a
 #' normal approximation because moderated df can still be modest. The
 #' detectable effect is then ncp * SE. Returns 0 when `power <= alpha`, and NA
-#' for an invalid alpha or when no root lies in [0, t_crit + 20]. Solved once
+#' for an invalid alpha or when no root is bracketed below 1e8. Solved once
 #' per unique (alpha, df) pair, since df is typically constant across proteins.
 solve_ncp <- function(alpha, df, power = 0.80) {
   n <- max(length(alpha), length(df))
@@ -638,8 +648,11 @@ solve_ncp <- function(alpha, df, power = 0.80) {
       if (f(0) >= 0) {
         return(0)
       }
-      hi <- crit + 20
-      if (f(hi) < 0) {
+      hi <- max(crit + 20, crit * 2)
+      while (is.finite(hi) && hi < 1e8 && f(hi) < 0) {
+        hi <- hi * 2
+      }
+      if (!is.finite(hi) || f(hi) < 0) {
         return(NA_real_)
       }
       stats::uniroot(f, c(0, hi), tol = 1e-6)$root
@@ -977,7 +990,7 @@ simulate_pipeline_mdd <- function(
               # matrices they only repeat. The realised NA rate is reported in
               # `settings` instead. Warnings on the real matrix, raised in the
               # main pipeline, are unaffected.
-              sim_data <- suppressWarnings(groupwise_imputation(
+              sim_data <- suppressWarnings(groupwise_imputation_fast(
                 sim_data,
                 group_labels,
                 method = impute_method,
@@ -1463,6 +1476,9 @@ sam_labellings <- function(lab, n_perm, block = NULL) {
     function(ix) lfactorial(length(ix)) - sum(lfactorial(table(lab[ix]))),
     numeric(1)
   )))
+  if (is.finite(n_distinct) && n_distinct < 1e15) {
+    n_distinct <- round(n_distinct)
+  }
   if (length(grp) == 2 && n_distinct <= n_perm) {
     # Per block: every choice of which samples carry the first label.
     splits <- lapply(strata, function(ix) {
@@ -1725,7 +1741,7 @@ sam_contrast <- function(
   if (is.null(delta)) {
     hit <- which(q_grid <= fdr)
     sel <- if (length(hit) > 0) hit[1] else NA_integer_
-    called <- q_value <= fdr
+    called <- (k >= 1) & (q_value <= fdr)
   } else {
     sel <- match(delta, grid)
     called <- delta_i >= delta
@@ -3006,6 +3022,9 @@ run_per_contrast_enrichment <- function(
   }
   per <- lapply(names(gene_clusters), function(cmp) {
     if (is.null(go_sets)) {
+      want_readable <- is.null(labels) &&
+        !identical(keytype, "SYMBOL") &&
+        ("SYMBOL" %in% AnnotationDbi::keytypes(orgdb))
       eg <- clusterProfiler::enrichGO(
         gene = gene_clusters[[cmp]],
         OrgDb = orgdb,
@@ -3013,16 +3032,11 @@ run_per_contrast_enrichment <- function(
         ont = ont,
         universe = universe,
         pvalueCutoff = pvalue_cutoff,
-        qvalueCutoff = qvalue_cutoff
+        qvalueCutoff = qvalue_cutoff,
+        readable = want_readable
       )
       if (is.null(eg) || nrow(as.data.frame(eg)) == 0) {
         return(NULL)
-      }
-      if (is.null(labels) && !identical(keytype, "SYMBOL")) {
-        eg <- tryCatch(
-          clusterProfiler::setReadable(eg, OrgDb = orgdb, keyType = keytype),
-          error = function(e) eg
-        )
       }
       d <- as.data.frame(eg)
     } else {
