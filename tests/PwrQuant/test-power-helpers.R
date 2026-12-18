@@ -41,3 +41,15 @@ test_that("solve_ncp is vectorised, monotone in df, and handles edge cases", {
   expect_true(is.na(solve_ncp(NA_real_, 10)))
   expect_equal(solve_ncp(0.5, 10, power = 0.4), 0) # power below alpha
 })
+
+test_that("solve_ncp brackets the root at small df and stringent BH/Bonferroni alpha", {
+  for (d in c(1, 2, 3)) {
+    for (pwr in c(0.80, 0.95)) {
+      ncp <- solve_ncp(1e-5, d, power = pwr)
+      expect_true(is.finite(ncp) && ncp > 0)
+      crit <- qt(1 - 1e-5 / 2, d)
+      achieved <- pt(crit, d, ncp, lower.tail = FALSE) + pt(-crit, d, ncp)
+      expect_equal(achieved, pwr, tolerance = 1e-4)
+    }
+  }
+})
