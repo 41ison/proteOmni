@@ -410,6 +410,61 @@ test_that("run_per_contrast_enrichment tests pre-built go_sets per ontology", {
     run_per_contrast_enrichment(list(a = hits)),
     "orgdb.*go_sets"
   )
+
+  # Exact one-sided hypergeometric upper-tail p-value and BH p.adjust parity:
+  # BP annotates N = 300 background genes, GO:BP1 has M = 20 genes, query has
+  # n = 15 annotated BP genes, all k = 15 in GO:BP1.
+  expected_p <- stats::phyper(15 - 1, 20, 300 - 20, 15, lower.tail = FALSE)
+  bp_rows <- all_res[all_res$ONTOLOGY == "BP", ]
+  expect_equal(
+    bp_rows$pvalue[bp_rows$ID == "GO:BP1"],
+    expected_p,
+    tolerance = 1e-12
+  )
+  expect_equal(
+    bp_rows$p.adjust,
+    stats::p.adjust(bp_rows$pvalue, method = "BH"),
+    tolerance = 1e-12
+  )
+})
+
+test_that("run_per_contrast_enrichment executes the primary enrichGO() branch on ENTREZID OrgDbs", {
+  skip_if_not_installed("org.Hs.eg.db")
+  skip_if_not_installed("clusterProfiler")
+  hs <- suppressMessages(org.Hs.eg.db::org.Hs.eg.db)
+  expect_true(orgdb_serves_entrez(hs))
+
+  # Human proteasome / chaperone UniProt accessions (strongly enriched in BP)
+  chaperones <- c(
+    "P0DMV8",
+    "P11142",
+    "P07900",
+    "P08238",
+    "P10809",
+    "P61604",
+    "P17987",
+    "P78371",
+    "P49368",
+    "P50990"
+  )
+  bg <- unique(c(chaperones, head(AnnotationDbi::keys(hs, "UNIPROT"), 120)))
+  res <- suppressWarnings(suppressMessages(run_per_contrast_enrichment(
+    list(contrast_1 = chaperones),
+    orgdb = hs,
+    keytype = "UNIPROT",
+    universe = bg,
+    ont = "BP",
+    pvalue_cutoff = 0.05,
+    qvalue_cutoff = 0.2
+  )))
+  expect_s3_class(res, "data.frame")
+  expect_gt(nrow(res), 0L)
+  expect_true(all(res$p.adjust <= 0.05))
+  expect_equal(as.character(unique(res$Group)), "contrast_1")
+  # readable = TRUE maps UniProt accessions to human gene symbols (e.g. HSP90AA1 / HSPA8 / HSPD1).
+  genes_top <- strsplit(as.character(res$geneID[1]), "/", fixed = TRUE)[[1]]
+  expect_false(any(genes_top %in% chaperones))
+  expect_true(any(c("HSP90AA1", "HSP90AB1", "HSPA8", "HSPD1") %in% genes_top))
 })
 
 test_that("parse_ratio_fraction converts GeneRatio strings", {
