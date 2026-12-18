@@ -22,7 +22,8 @@ needed <- c(
   "apply_simulated_missingness",
   "simulate_pipeline_mdd",
   "simulate_mdd_by_replicates",
-  "groupwise_imputation"
+  "groupwise_imputation",
+  "groupwise_imputation_fast"
 )
 missing_fns <- needed[!vapply(needed, exists, logical(1), envir = helper_env)]
 stopifnot(length(missing_fns) == 0)
@@ -66,7 +67,7 @@ cat(sprintf(
 # MinProb draws from the left tail, so unlike KNN it is stochastic: seed it or
 # the fitted priors (and everything downstream) shift between runs.
 set.seed(4817)
-log2_mat <- groupwise_imputation(
+log2_mat <- groupwise_imputation_fast(
   log2_mat_raw,
   group_labels,
   method = "minprob",
