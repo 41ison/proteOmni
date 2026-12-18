@@ -63,6 +63,36 @@ test_that("missingness arm uses the fitted MNAR model and imputation", {
   expect_true(all(res_ls$curve$Missing_Rate > 0))
 })
 
+test_that("missingness arm runs every user-side imputation strategy including missForest", {
+  skip_if_not_installed("missForest")
+  skip_if_not_installed("impute")
+  skip_if_not_installed("pcaMethods")
+
+  tiny_fit <- fit_pwrquant(
+    pq_log2_complete[seq_len(60), ],
+    pq_groups,
+    contrasts = "m1-m0"
+  )
+  mm <- estimate_missingness_model(pq_log2)
+
+  for (m in c("missforest", "knn", "bpca")) {
+    res <- simulate_pipeline_mdd(
+      contrast_fit = tiny_fit$contrast_fit,
+      design = tiny_fit$design,
+      contrast_matrix = tiny_fit$contrast_matrix,
+      lfc_grid = c(0.5, 2),
+      n_sim = 1L,
+      seed = 3141,
+      miss_model = mm,
+      impute_method = m,
+      knn_k = if (m == "knn") 5L else NULL
+    )
+    expect_equal(res$settings$impute_method, m)
+    expect_true(all(res$curve$Missing_Rate > 0))
+    expect_true(all(res$curve$Power >= 0 & res$curve$Power <= 1))
+  }
+})
+
 test_that("replicate sweep returns one MDD per contrast and n", {
   sweep <- simulate_mdd_by_replicates(
     sim_fit$contrast_fit,
