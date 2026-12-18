@@ -72,3 +72,74 @@ test_that("TMM-normalised matrix runs through the pipeline", {
   expect_equal(nrow(out), nrow(norm) * length(pq_contrasts))
   expect_false(anyNA(out$logFC))
 })
+
+test_that("eBayes(trend = FALSE) matches limma::topTable and power formulas", {
+  fit_flat <- fit_pwrquant(pq_log2_67[1:300, ], pq_groups, trend = FALSE)
+  expect_length(fit_flat$contrast_fit$s2.prior, 1L)
+
+  out <- extract_power_stats_fast(
+    fit_flat$contrast_fit,
+    fdr = 0.05,
+    target_power = 0.80
+  )
+  tt1 <- limma::topTable(
+    fit_flat$contrast_fit,
+    coef = "m1-m0",
+    number = Inf,
+    sort.by = "none",
+    adjust.method = "BH"
+  )
+  sub1 <- out[out$comparison == "m1-m0", ]
+  expect_equal(sub1$logFC, tt1$logFC)
+  expect_equal(sub1$t, tt1$t)
+  expect_equal(sub1$P.Value, tt1$P.Value)
+  expect_equal(sub1$adj.P.Val, tt1$adj.P.Val)
+  expect_equal(sub1$t, unname(sub1$logFC / sub1$SE), tolerance = 1e-8)
+})
+
+test_that("trend = TRUE drops unestimable rows so eBayes succeeds on sparse slices", {
+  skip_if_not_installed("MASS")
+  sparse <- pq_log2[1:250, ] # includes all-NA proteins (sigma / Amean = NA)
+  fit_sp <- suppressWarnings(fit_pwrquant(sparse, pq_groups, trend = TRUE))
+  expect_lt(nrow(fit_sp$contrast_fit$coefficients), nrow(sparse))
+  expect_true(all(is.finite(fit_sp$contrast_fit$s2.post)))
+})
+
+test_that("robust limma after missForest imputation matches topTable", {
+  skip_if_not_installed("missForest")
+  skip_if_not_installed("MASS")
+  imp <- groupwise_imputation_fast(
+    pq_log2_67[1:60, ],
+    pq_groups,
+    method = "missforest",
+    verbose = FALSE
+  )
+  fit_rob <- suppressWarnings(
+    fit_pwrquant(imp, pq_groups, contrasts = "m1-m0", method = "robust")
+  )
+  out <- extract_power_stats_fast(fit_rob$contrast_fit)
+  tt <- limma::topTable(
+    fit_rob$contrast_fit,
+    coef = "m1-m0",
+    number = Inf,
+    sort.by = "none",
+    adjust.method = "BH"
+  )
+  expect_equal(out$logFC, tt$logFC)
+  expect_equal(out$adj.P.Val, tt$adj.P.Val)
+  expect_equal(out$t, unname(out$logFC / out$SE), tolerance = 1e-8)
+})
+
+test_that("non-pairwise linear contrasts propagate fractional weights through SE and t", {
+  spec <- "(m1+m2)/2-m0"
+  fit_multi <- fit_pwrquant(
+    pq_log2_complete[1:100, ],
+    pq_groups,
+    contrasts = spec
+  )
+  out <- extract_power_stats_fast(fit_multi$contrast_fit)
+  expect_equal(unique(out$comparison), spec)
+  expect_equal(out$t, unname(out$logFC / out$SE), tolerance = 1e-8)
+  gt <- contrast_group_table(fit_multi$contrast_matrix)
+  expect_true(is.na(gt$group_a) && is.na(gt$group_b))
+})
