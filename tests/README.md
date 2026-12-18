@@ -68,22 +68,22 @@ A passing run ends like this:
 ✔ | F W  S  OK | Context
 ✔ |        149 | contrasts
 ✔ |          8 | cv
-✔ |        107 | id-helpers [3.6s]
-✔ |         62 | imputation
+✔ |        116 | id-helpers [12.7s]
+✔ |         82 | imputation
 ✔ |         21 | ingestion
-✔ |         19 | limma-pipeline
+✔ |         33 | limma-pipeline
 ✔ |         16 | missingness
 ✔ |        376 | plot-helpers
-✔ |         15 | power-helpers
-✔ |         77 | sam [1.8s]
-✔ |         51 | server [22.5s]
-✔ |         22 | simulation
-✔ |         18 | tmm
+✔ |         27 | power-helpers
+✔ |         89 | sam [1.3s]
+✔ |         91 | server [36.9s]
+✔ |         31 | simulation
+✔ |         20 | tmm
 
 ══ Results ══════════════════════════════════════════════════════════════
-Duration: 29.8 s
+Duration: 53.5 s
 
-[ FAIL 0 | WARN 0 | SKIP 0 | PASS 941 ]
+[ FAIL 0 | WARN 0 | SKIP 0 | PASS 1059 ]
 ```
 
 How to read it:
@@ -101,12 +101,13 @@ How to read it:
   | `impute` | KNN imputation and k selection |
   | `missForest` | missForest imputation |
   | `pcaMethods` | Bayesian PCA imputation |
-  | `edgeR` | all of `test-tmm.R` and the TMM pipeline test |
+  | `edgeR` | all of `test-tmm.R` and the TMM pipeline / server tests |
+  | `sva` | the ComBat batch-correction server tests |
   | `ggplot2`, `ggtext` | the SAM plot-building test in `test-sam.R` |
   | `shiny`, `shinyjs`, `shinydashboard`, `tidyverse`, `DT`, `data.table` | `test-server.R` |
 
 - **`PASS`** counts expectations, not tests, so it changes whenever tests are
-  added. 941 is the count at the time of writing, with every optional package
+  added. 1059 is the count at the time of writing, with every optional package
   installed.
 - The duration depends on the machine. `server` is the slowest context because
   it drives the real upload reactives through `shiny::testServer()`.
@@ -118,16 +119,16 @@ How to read it:
 | `test-ingestion.R` | Shape, IDs and missingness profile of the training matrix; `log2(x + 1)`; the groupwise valid-value filter |
 | `test-contrasts.R` | `build_contrast_matrix()`, `contrast_pair_labels()` and `contrast_group_table()` with free-form condition names (regex metacharacters, operators, hyphens); rejection of unresolvable or unsafe contrasts without evaluating them |
 | `test-cv.R` | `compute_cv_mtx()` and its compiled twin |
-| `test-id-helpers.R` | UniProt accession parsing, GO key-type detection, organism tables |
-| `test-imputation.R` | `groupwise_imputation()` for MinProb, KNN, missForest and BPCA; `select_knn_k()` |
+| `test-id-helpers.R` | UniProt accession parsing, GO key-type detection, organism tables, UniProt GO ancestor propagation, and `run_per_contrast_enrichment()` (`enrichGO` and `enricher` branches, hypergeometric p-values and per-ontology BH adjustment) |
+| `test-imputation.R` | `groupwise_imputation_fast()` and its parity with `groupwise_imputation()` for MinProb, KNN, missForest and BPCA; fallback chains; `select_knn_k()` |
 | `test-missingness.R` | The intensity-dependent dropout model and simulated missingness |
-| `test-tmm.R` | TMM normalization, its fallbacks and input validation |
-| `test-limma-pipeline.R` | The limma fit on the training matrix and `extract_power_stats()` |
-| `test-sam.R` | SAM: the statistic against the pooled-variance t-test, s0, complete and blocked (within-batch) label permutations, the Δ table, q-values, both FDR estimators, missing values and the result layout |
-| `test-power-helpers.R` | `bh_effective_alpha()` and `solve_ncp()` |
-| `test-simulation.R` | `simulate_pipeline_mdd()` (grid and bisection) and the replicate sweep |
+| `test-tmm.R` | TMM normalization, non-detect zero exclusion, fallbacks and input validation |
+| `test-limma-pipeline.R` | The limma fit (`ls` and `robust`, `trend = TRUE` and `FALSE`, non-pairwise contrasts) and `extract_power_stats()` / `extract_power_stats_fast()` |
+| `test-sam.R` | SAM: the statistic against the pooled-variance t-test, `s0` modes (`auto`, `percentile`, `zero`), multi-group contrasts, complete and blocked (within-batch) label permutations (including exact `n_perm = choose(2k, k)` boundary), the Δ table, q-values, both FDR estimators, missing values and the result layout |
+| `test-power-helpers.R` | `bh_effective_alpha()` and `solve_ncp()` (including small-`df` stringent-alpha bracketing) |
+| `test-simulation.R` | `simulate_pipeline_mdd()` (grid, bisection, and every imputation strategy under MNAR dropout) and the replicate sweep |
 | `test-plot-helpers.R` | Heatmap clustering, palettes and STRING colour helpers |
-| `test-server.R` | Upload, log2 toggle, sample exclusion, the end-to-end limma run with free-form condition and display names, and the per-run parameter log in `PwrQuant_server()` |
+| `test-server.R` | Upload, log2 toggle, sample exclusion, end-to-end `limma` and `SAM` runs (including `missForest` via `groupwise_imputation_fast()` + downshift + `imputation_driven` suppression, `ComBat` batch correction and fallback, all 5 normalizations, `trend = TRUE/FALSE`, and prospective MDD), and the per-run parameter log in `PwrQuant_server()` |
 
 The imputation tests check that each method fills every gap it should, leaves
 observed values unchanged, and leaves proteins that are entirely missing in a
