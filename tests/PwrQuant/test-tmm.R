@@ -73,3 +73,15 @@ test_that("TMM input validation", {
   bad[-1, 3] <- NA
   expect_error(tmm_normalize_log2(bad), "fewer than two detected")
 })
+
+test_that("TMM treats cells <= nondetect_log2 (raw zeros mapped by log2(0+1)) as non-detects", {
+  with_na <- pq_log2_complete[1:120, 1:4]
+  with_na[1:25, 2] <- NA
+  with_zero <- with_na
+  with_zero[1:25, 2] <- 0 # log2(0 + 1) == 0
+
+  f_na <- attr(tmm_normalize_log2(with_na), "tmm")
+  f_zero <- attr(tmm_normalize_log2(with_zero), "tmm")
+  expect_equal(f_zero$scale_factor, f_na$scale_factor)
+  expect_equal(f_zero$n_shared, f_na$n_shared)
+})
